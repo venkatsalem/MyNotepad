@@ -28,11 +28,13 @@ async function main() {
       /^\/shared($|\/)/,
       /^\/scripts($|\/)/,
       /^\/\.git($|\/)/,
+      /^\/\.github($|\/)/,
       /^\/node_modules($|\/)/,
       /^\/release($|\/)/,
       /^\/tsconfig.*\.json$/,
       /^\/vite\.config\.ts$/,
       /^\/index\.html$/,
+      /^\/.*\.md$/,
       /^\/\.gitignore$/
     ]
   });

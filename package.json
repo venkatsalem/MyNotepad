@@ -1,9 +1,25 @@
 {
   "name": "mynotepad",
   "version": "1.0.0",
-  "private": true,
   "description": "Minimalist Notepad++-inspired multi-tab code and text editor built with Electron, React, and Monaco",
   "license": "MIT",
+  "author": "Venkat Sadasivam",
+  "homepage": "https://github.com/venkatsalem/MyNotepad#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/venkatsalem/MyNotepad.git"
+  },
+  "bugs": {
+    "url": "https://github.com/venkatsalem/MyNotepad/issues"
+  },
+  "keywords": [
+    "notepad",
+    "text-editor",
+    "code-editor",
+    "monaco",
+    "electron",
+    "notepad-plus-plus"
+  ],
   "main": "dist-electron/electron/main.js",
   "scripts": {
     "dev": "concurrently -k \"vite\" \"wait-on tcp:5174 && tsc -p tsconfig.electron.json && electron .\"",

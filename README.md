@@ -1,0 +1,86 @@
+# MyNotepad
+
+A minimalist, Notepad++-inspired multi-tab text and code editor built with **Electron**, **React**, **TypeScript**, and **Monaco Editor**.
+
+## Features
+
+- **Multi-Tab Workspace**
+  - Independent Monaco editor model per tab (separate Undo/Redo history, cursor position, and scroll state).
+  - Drag-and-drop tabs to reorder them; align the tab strip **Left** (default), **Middle**, or **Right** in Settings.
+  - Right-click unsaved tabs to rename them inline (with automatic syntax detection if you include an extension like `.md` or `.json`), close other clean tabs, copy full path, or reveal files in Explorer.
+  - Middle-click to close tabs; drag and drop files onto the window to open them.
+- **Non-Intrusive Find & Replace**
+  - Renders directly over the tab strip (`Ctrl+F` / `Ctrl+H`) so the editor viewport never shifts or covers document lines.
+  - Supports **Match Case** (`Aa`), **Whole Word** (`ab`), **Regex** (`.*`), live match counts, overview ruler highlights, and undo-friendly **Replace** / **Replace All**.
+- **Themes, Look & Feel, and Fonts**
+  - Click the top-right gear icon to switch **Theme** (**System**, **Light**, **Dark**), **Look & Feel** (**Modern** slim UI vs **Classic (Thick)** Notepad++-style beveled controls and wide scrollbars), and **Editor Font**.
+  - Ships with bundled `JetBrains Mono` (`@fontsource/jetbrains-mono`) plus system presets (`Consolas`, `Cascadia Mono`, `Courier New`, `Lucida Console`), and automatically shows supported **Google Fonts** installed on your Windows machine.
+- **Persistence & Windows Integration**
+  - Automatically restores open files, unsaved drafts, tab order, window bounds, and preferences across launches (with first-run migration from legacy `%LOCALAPPDATA%\mynotepad\session.txt` drafts if present).
+  - Single-instance lock opens files from Explorer directly as new tabs in the running window.
+
+## Keyboard Shortcuts
+
+| Action | Shortcut |
+| --- | --- |
+| New Tab | `Ctrl+N` |
+| Open File(s) | `Ctrl+O` |
+| Save / Save As | `Ctrl+S` / `Ctrl+Shift+S` |
+| Close Tab | `Ctrl+W` (or Middle-Click tab) |
+| Switch Tabs | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
+| Find / Replace | `Ctrl+F` / `Ctrl+H` |
+| Next / Previous Match | `F3` / `Shift+F3` |
+| Toggle Word Wrap | `Alt+Z` |
+| Close Find Bar / Menu | `Esc` |
+
+## Getting Started
+
+### Prerequisites
+- [Node.js](https://nodejs.org/) (v20+ recommended)
+
+### Install & Run in Development
+
+```bash
+npm install
+npm run dev
+```
+
+### Build & Run Production App
+
+```bash
+npm start
+```
+
+### Package Windows Executable
+
+```bash
+npm run package
+```
+
+Outputs `release/MyNotepad-win32-x64/MyNotepad.exe`.
+
+### Create Desktop & Start Menu Shortcuts (Windows)
+
+```bash
+npm run shortcut
+```
+
+Supports optional flags: `--desktop`, `--startmenu`, and `--build`.
+
+### Windows Explorer Context Menu
+
+Run [register.bat](register.bat) (or import [context-menu-install.reg](context-menu-install.reg)) to add **Edit with mynotepad** on files and **Open mynotepad here** on folder backgrounds. Run [unregister.bat](unregister.bat) (or import [context-menu-uninstall.reg](context-menu-uninstall.reg)) to remove them.
+
+## Tech Stack
+
+- **Shell:** Electron
+- **UI:** React, TypeScript, Vite, Lucide Icons
+- **Editor Engine:** Monaco Editor (`@monaco-editor/react`, `monaco-editor`)
+
+## Contributing
+
+Contributions, bug reports, and feature ideas are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+
+## License
+
+Licensed under the [MIT License](LICENSE).
