@@ -1,0 +1,24 @@
+Windows Registry Editor Version 5.00
+
+; Adds "Edit with mynotepad" to the right-click context menu for any file,
+; and "Open mynotepad here" for the folder background.
+; Current user only — no admin required.
+;
+; If you move or publish mynotepad.exe elsewhere, edit the four paths below.
+; .reg syntax: backslashes must be doubled, inner quotes escaped as \"
+; Current path assumes the packaged Electron build at:
+;   D:\Venkat\Apps\MyNotepad\release\MyNotepad-win32-x64\MyNotepad.exe
+
+[HKEY_CURRENT_USER\Software\Classes\*\shell\Edit with mynotepad]
+@="Edit with mynotepad"
+"Icon"="\"D:\\Venkat\\Apps\\MyNotepad\\release\\MyNotepad-win32-x64\\MyNotepad.exe\",0"
+
+[HKEY_CURRENT_USER\Software\Classes\*\shell\Edit with mynotepad\command]
+@="\"D:\\Venkat\\Apps\\MyNotepad\\release\\MyNotepad-win32-x64\\MyNotepad.exe\" \"%1\""
+
+[HKEY_CURRENT_USER\Software\Classes\Directory\Background\shell\Open mynotepad here]
+@="Open mynotepad here"
+"Icon"="\"D:\\Venkat\\Apps\\MyNotepad\\release\\MyNotepad-win32-x64\\MyNotepad.exe\",0"
+
+[HKEY_CURRENT_USER\Software\Classes\Directory\Background\shell\Open mynotepad here\command]
+@="\"D:\\Venkat\\Apps\\MyNotepad\\release\\MyNotepad-win32-x64\\MyNotepad.exe\""
