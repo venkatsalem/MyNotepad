@@ -2,6 +2,5 @@ node_modules/
 dist/
 dist-electron/
 release/
-legacy-winforms/
 .DS_Store
 Thumbs.db

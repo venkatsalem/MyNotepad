@@ -7,13 +7,9 @@ setlocal
 set "EXE="
 if exist "%~dp0release\MyNotepad-win32-x64\MyNotepad.exe" set "EXE=%~dp0release\MyNotepad-win32-x64\MyNotepad.exe"
 if not defined EXE if exist "%~dp0MyNotepad.exe" set "EXE=%~dp0MyNotepad.exe"
-if not defined EXE if exist "%~dp0mynotepad.exe" set "EXE=%~dp0mynotepad.exe"
-if not defined EXE if exist "%~dp0bin\Release\net8.0-windows\win-x64\publish\mynotepad.exe" set "EXE=%~dp0bin\Release\net8.0-windows\win-x64\publish\mynotepad.exe"
-if not defined EXE if exist "%~dp0bin\Release\net8.0-windows\win-x64\mynotepad.exe" set "EXE=%~dp0bin\Release\net8.0-windows\win-x64\mynotepad.exe"
-if not defined EXE if exist "%~dp0bin\Debug\net8.0-windows\win-x64\mynotepad.exe" set "EXE=%~dp0bin\Debug\net8.0-windows\win-x64\mynotepad.exe"
 
 if not defined EXE (
-    echo [ERROR] Could not find mynotepad.exe. Build the project first, or place register.bat next to mynotepad.exe.
+    echo [ERROR] Could not find MyNotepad.exe. Run "npm run package" first.
     exit /b 1
 )
 
