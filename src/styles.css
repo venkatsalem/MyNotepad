@@ -51,7 +51,7 @@ body,
   color: var(--text-primary);
   font-family: var(--font-ui);
   font-size: 13px;
-  -webkit-font-smoothing: antialiased;
+  -webkit-font-smoothing: auto;
 }
 
 .app-shell {
@@ -482,7 +482,7 @@ body,
 
 /* Settings Modal */
 .settings-modal {
-  max-width: 440px;
+  max-width: 470px;
   gap: 16px;
 }
 
@@ -514,6 +514,10 @@ body,
   background: var(--bg-root);
   border: 1px solid var(--border);
   border-radius: 7px;
+}
+
+.segmented-group.cols-4 {
+  grid-template-columns: repeat(4, 1fr);
 }
 
 .segmented-btn {

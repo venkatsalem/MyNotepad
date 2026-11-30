@@ -89,6 +89,15 @@ const BUNDLED_FONT_FAMILIES = new Set(['jetbrains mono']);
 
 const WORD_SEPARATORS = '`~!@#$%^&*()-=+[{]}\\|;:\'",.<>/?';
 
+type FontWeightOption = '200' | '300' | '400' | '500';
+
+const FONT_WEIGHT_OPTIONS: Array<{ id: FontWeightOption; label: string }> = [
+  { id: '200', label: 'Extra Light' },
+  { id: '300', label: 'Light' },
+  { id: '400', label: 'Regular' },
+  { id: '500', label: 'Medium' }
+];
+
 function isLikelyMonospaceFont(fontCss: string): boolean {
   return /(?:mono|code|consolas|console|courier|inconsolata|cousine|recursive|sono|vt323|silkscreen|fixed|terminal)/i.test(
     fontCss
@@ -141,6 +150,12 @@ export const App: React.FC = () => {
   const [fontSize, setFontSize] = useState<number>(() => {
     const n = Number(localStorage.getItem('mynotepad.fontSize'));
     return Number.isFinite(n) && n >= 10 && n <= 32 ? n : 14;
+  });
+  const [fontWeightPref, setFontWeightPref] = useState<FontWeightOption>(() => {
+    const saved = localStorage.getItem('mynotepad.fontWeight');
+    return FONT_WEIGHT_OPTIONS.some((w) => w.id === saved)
+      ? (saved as FontWeightOption)
+      : '400';
   });
 
   const [tabs, setTabs] = useState<EditorTab[]>([]);
@@ -283,6 +298,19 @@ export const App: React.FC = () => {
     localStorage.setItem('mynotepad.fontSize', String(fontSize));
     monacoRef.current?.editor.remeasureFonts();
   }, [fontSize]);
+
+  useEffect(() => {
+    localStorage.setItem('mynotepad.fontWeight', fontWeightPref);
+    const runRemeasure = () => monacoRef.current?.editor.remeasureFonts();
+    requestAnimationFrame(runRemeasure);
+    if ('fonts' in document) {
+      const primary = resolvedFontFamily.split(',')[0]?.trim() || 'monospace';
+      void document.fonts
+        .load(`${fontWeightPref} ${fontSize}px ${primary}`)
+        .catch(() => {})
+        .finally(runRemeasure);
+    }
+  }, [fontWeightPref, fontSize, resolvedFontFamily]);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? null,
@@ -1328,6 +1356,7 @@ export const App: React.FC = () => {
             options={{
               fontFamily: resolvedFontFamily,
               fontSize,
+              fontWeight: fontWeightPref,
               fontLigatures: false,
               disableMonospaceOptimizations: !isLikelyMonospaceFont(resolvedFontFamily),
               cursorWidth: uiStyle === 'classic' ? 3 : 2,
@@ -1740,6 +1769,22 @@ export const App: React.FC = () => {
                   </optgroup>
                 )}
               </select>
+            </div>
+
+            <div className="setting-section">
+              <div className="setting-label">Font Weight</div>
+              <div className="segmented-group cols-4">
+                {FONT_WEIGHT_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`segmented-btn ${fontWeightPref === opt.id ? 'active' : ''}`}
+                    onClick={() => setFontWeightPref(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="modal-actions">
