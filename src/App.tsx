@@ -1362,8 +1362,8 @@ export const App: React.FC = () => {
               cursorWidth: uiStyle === 'classic' ? 3 : 2,
               lineNumbersMinChars: uiStyle === 'classic' ? 5 : 4,
               scrollbar: {
-                verticalScrollbarSize: uiStyle === 'classic' ? 16 : 10,
-                horizontalScrollbarSize: uiStyle === 'classic' ? 16 : 10
+                verticalScrollbarSize: uiStyle === 'classic' ? 20 : 16,
+                horizontalScrollbarSize: uiStyle === 'classic' ? 20 : 16
               },
               wordWrap: wordWrap ? 'on' : 'off',
               minimap: { enabled: showMinimap },
