@@ -3,12 +3,15 @@ import {
   BrowserWindow,
   dialog,
   ipcMain,
+  Menu,
+  MenuItemConstructorOptions,
   nativeTheme,
   shell
 } from 'electron';
 import { execFile } from 'child_process';
 import fs from 'fs';
 import net from 'net';
+import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
 
@@ -94,53 +97,64 @@ function detectEol(text: string): LineEnding {
   return text.includes('\r\n') ? 'CRLF' : 'LF';
 }
 
-const KNOWN_GOOGLE_EDITOR_FONTS = new Set([
-  'anonymous pro',
-  'azeret mono',
-  'b612 mono',
-  'chivo mono',
-  'cousine',
-  'cutive mono',
-  'dm mono',
-  'fira code',
-  'fira mono',
-  'fragment mono',
-  'google sans',
-  'google sans code',
-  'google sans display',
-  'google sans mono',
-  'google sans text',
-  'ibm plex mono',
-  'inconsolata',
-  'jetbrains mono',
-  'kode mono',
-  'm plus 1 code',
-  'major mono display',
-  'martian mono',
-  'nanum gothic coding',
-  'noto sans mono',
-  'nova mono',
-  'overpass mono',
-  'oxygen mono',
-  'pt mono',
-  'recursive',
-  'red hat mono',
-  'roboto mono',
-  'share tech mono',
-  'silkscreen',
-  'sono',
-  'source code pro',
-  'space mono',
-  'spline sans mono',
-  'syne mono',
-  'ubuntu mono',
-  'victor mono',
-  'vt323',
-  'xanh mono'
-]);
+const KNOWN_GOOGLE_EDITOR_FONT_NAMES = [
+  'Anonymous Pro',
+  'Azeret Mono',
+  'B612 Mono',
+  'Chivo Mono',
+  'Cousine',
+  'Cutive Mono',
+  'DM Mono',
+  'Fira Code',
+  'Fira Mono',
+  'Fragment Mono',
+  'Google Sans',
+  'Google Sans Code',
+  'Google Sans Display',
+  'Google Sans Mono',
+  'Google Sans Text',
+  'IBM Plex Mono',
+  'Inconsolata',
+  'JetBrains Mono',
+  'Kode Mono',
+  'M PLUS 1 Code',
+  'Major Mono Display',
+  'Martian Mono',
+  'Nanum Gothic Coding',
+  'Noto Sans Mono',
+  'Nova Mono',
+  'Overpass Mono',
+  'Oxygen Mono',
+  'PT Mono',
+  'Recursive',
+  'Red Hat Mono',
+  'Roboto Mono',
+  'Share Tech Mono',
+  'Silkscreen',
+  'Sono',
+  'Source Code Pro',
+  'Space Mono',
+  'Spline Sans Mono',
+  'Syne Mono',
+  'Ubuntu Mono',
+  'Victor Mono',
+  'VT323',
+  'Xanh Mono'
+];
+
+const KNOWN_GOOGLE_EDITOR_FONTS = new Set(
+  KNOWN_GOOGLE_EDITOR_FONT_NAMES.map((n) => n.toLowerCase())
+);
+
+const KNOWN_GOOGLE_FONT_BY_COMPACT_KEY = new Map<string, string>(
+  KNOWN_GOOGLE_EDITOR_FONT_NAMES.map((n) => [
+    n.toLowerCase().replace(/[\s_-]+/g, ''),
+    n
+  ])
+);
 
 const FONT_STYLE_SUFFIX_RE =
-  /[\s-]+(?:Regular|Bold|Italic|Oblique|Variable|Light|ExtraLight|UltraLight|Thin|Medium|SemiBold|DemiBold|ExtraBold|UltraBold|Black|Heavy|Book|Roman|Condensed|Expanded)$/i;
+  /[\s_-]+(?:Regular|Bold|Italic|Oblique|Variable|Light|ExtraLight|UltraLight|Thin|Medium|SemiBold|DemiBold|ExtraBold|UltraBold|Black|Heavy|Book|Roman|Condensed|Expanded|VF|NerdFont\w*|NF\w*)$/i;
 
 function normalizeRegistryFontFamily(rawName: string): string {
   let name = rawName.replace(/\s*\([^)]*\)\s*$/g, '').trim();
@@ -163,46 +177,108 @@ function isFontFilePresent(valueData: string): boolean {
   }
 }
 
+function scanFontDirectory(
+  dir: string,
+  found: Map<string, string>,
+  depth = 0
+): void {
+  if (depth > 2) return;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      scanFontDirectory(fullPath, found, depth + 1);
+      continue;
+    }
+    if (!/\.(?:ttf|otf|ttc)$/i.test(entry.name)) continue;
+
+    const base = entry.name.replace(/\.[^.]+$/, '');
+    const cleaned = normalizeRegistryFontFamily(base);
+    if (!cleaned) continue;
+
+    const compact = cleaned.toLowerCase().replace(/[\s_-]+/g, '');
+    const canonical = KNOWN_GOOGLE_FONT_BY_COMPACT_KEY.get(compact);
+    if (canonical) {
+      found.set(canonical.toLowerCase(), canonical);
+      continue;
+    }
+
+    const spaced = cleaned
+      .replace(/[_-]+/g, ' ')
+      .replace(/([a-z])([A-Z])/g, '$1 $2')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const lower = spaced.toLowerCase();
+    if (lower.startsWith('google ') && !found.has(lower)) {
+      found.set(lower, spaced);
+    }
+  }
+}
+
 let cachedInstalledGoogleFonts: string[] | null = null;
 
 async function getInstalledGoogleFonts(): Promise<string[]> {
   if (cachedInstalledGoogleFonts) return cachedInstalledGoogleFonts;
-  if (process.platform !== 'win32') {
-    cachedInstalledGoogleFonts = [];
-    return [];
-  }
-
-  const regKeys = [
-    'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts',
-    'HKCU\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts'
-  ];
 
   const found = new Map<string, string>();
-  for (const key of regKeys) {
-    try {
-      const { stdout } = await execFileAsync('reg.exe', ['query', key], {
-        windowsHide: true,
-        maxBuffer: 4 * 1024 * 1024
-      });
-      for (const line of stdout.split(/\r?\n/)) {
-        const match = /^\s{4}(.+?)\s{4}REG_(?:SZ|EXPAND_SZ)\s{4}(.+)$/i.exec(line);
-        if (!match) continue;
-        const [, rawName, rawFile] = match;
-        if (!isFontFilePresent(rawFile)) continue;
 
-        for (const part of rawName.split('&')) {
-          const family = normalizeRegistryFontFamily(part);
-          if (!family) continue;
-          const lower = family.toLowerCase();
-          if (lower.startsWith('google ') || KNOWN_GOOGLE_EDITOR_FONTS.has(lower)) {
-            if (!found.has(lower)) {
-              found.set(lower, family);
+  if (process.platform === 'win32') {
+    const regKeys = [
+      'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts',
+      'HKCU\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts'
+    ];
+
+    for (const key of regKeys) {
+      try {
+        const { stdout } = await execFileAsync('reg.exe', ['query', key], {
+          windowsHide: true,
+          maxBuffer: 4 * 1024 * 1024
+        });
+        for (const line of stdout.split(/\r?\n/)) {
+          const match = /^\s{4}(.+?)\s{4}REG_(?:SZ|EXPAND_SZ)\s{4}(.+)$/i.exec(line);
+          if (!match) continue;
+          const [, rawName, rawFile] = match;
+          if (!isFontFilePresent(rawFile)) continue;
+
+          for (const part of rawName.split('&')) {
+            const family = normalizeRegistryFontFamily(part);
+            if (!family) continue;
+            const lower = family.toLowerCase();
+            if (lower.startsWith('google ') || KNOWN_GOOGLE_EDITOR_FONTS.has(lower)) {
+              if (!found.has(lower)) {
+                found.set(lower, family);
+              }
             }
           }
         }
+      } catch {
+        // ignore missing/inaccessible registry hives
       }
-    } catch {
-      // ignore missing/inaccessible registry hives
+    }
+  } else if (process.platform === 'darwin') {
+    const fontDirs = [
+      path.join(os.homedir(), 'Library', 'Fonts'),
+      '/Library/Fonts',
+      '/System/Library/Fonts'
+    ];
+    for (const dir of fontDirs) {
+      scanFontDirectory(dir, found);
+    }
+  } else {
+    const fontDirs = [
+      path.join(os.homedir(), '.local', 'share', 'fonts'),
+      path.join(os.homedir(), '.fonts'),
+      '/usr/local/share/fonts',
+      '/usr/share/fonts'
+    ];
+    for (const dir of fontDirs) {
+      scanFontDirectory(dir, found);
     }
   }
 
@@ -416,9 +492,97 @@ function saveSession(payload: SessionStatePayload): void {
   }
 }
 
+function setupMacApplicationMenu(): void {
+  if (process.platform !== 'darwin') return;
+  const template: MenuItemConstructorOptions[] = [
+    {
+      label: app.name,
+      submenu: [
+        { role: 'about' },
+        { type: 'separator' },
+        { role: 'services' },
+        { type: 'separator' },
+        { role: 'hide' },
+        { role: 'hideOthers' },
+        { role: 'unhide' },
+        { type: 'separator' },
+        { role: 'quit' }
+      ]
+    },
+    {
+      label: 'File',
+      submenu: [
+        {
+          label: 'Close Window',
+          accelerator: 'CmdOrCtrl+Shift+W',
+          role: 'close'
+        }
+      ]
+    },
+    {
+      label: 'Edit',
+      submenu: [
+        { role: 'undo' },
+        { role: 'redo' },
+        { type: 'separator' },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        { role: 'pasteAndMatchStyle' },
+        { role: 'delete' },
+        { role: 'selectAll' }
+      ]
+    },
+    {
+      label: 'View',
+      submenu: [
+        { role: 'reload' },
+        { role: 'forceReload' },
+        { role: 'toggleDevTools' },
+        { type: 'separator' },
+        { role: 'resetZoom' },
+        { role: 'zoomIn' },
+        { role: 'zoomOut' },
+        { type: 'separator' },
+        { role: 'togglefullscreen' }
+      ]
+    },
+    {
+      label: 'Window',
+      submenu: [
+        { role: 'minimize' },
+        { role: 'zoom' },
+        { type: 'separator' },
+        { role: 'front' }
+      ]
+    }
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+function openFilePathInApp(filePath: string): void {
+  try {
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return;
+    const loaded = readLoadedFile(filePath);
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+      mainWindow.webContents.send('notepad:open-file', loaded);
+    } else {
+      pendingInitialFiles.push(loaded);
+    }
+  } catch {
+    // ignore unreadable file
+  }
+}
+
 function createWindow(): void {
   const state = loadWindowState();
-  const iconPath = path.join(__dirname, '../../app.ico');
+  const isMac = process.platform === 'darwin';
+  const iconPath =
+    process.platform === 'win32'
+      ? path.join(__dirname, '../../app.ico')
+      : path.join(__dirname, '../../app.png');
   const win = new BrowserWindow({
     width: state.width,
     height: state.height,
@@ -426,8 +590,8 @@ function createWindow(): void {
     y: state.y,
     minWidth: 560,
     minHeight: 400,
-    icon: fs.existsSync(iconPath) ? iconPath : undefined,
-    autoHideMenuBar: true,
+    icon: !isMac && fs.existsSync(iconPath) ? iconPath : undefined,
+    autoHideMenuBar: !isMac,
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#1e1f22' : '#f5f6f8',
     title: 'MyNotepad',
     webPreferences: {
@@ -438,7 +602,9 @@ function createWindow(): void {
   });
 
   mainWindow = win;
-  win.setMenuBarVisibility(false);
+  if (!isMac) {
+    win.setMenuBarVisibility(false);
+  }
 
   if (state.isMaximized) {
     win.maximize();
@@ -502,20 +668,29 @@ if (!gotSingleInstanceLock) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
       for (const filePath of extractFilePathsFromArgv(argv)) {
-        try {
-          mainWindow.webContents.send('notepad:open-file', readLoadedFile(filePath));
-        } catch {
-          // ignore unreadable file
-        }
+        openFilePathInApp(filePath);
       }
     }
   });
 }
 
-app.setAppUserModelId('com.venkat.mynotepad');
+// macOS Finder "Open With" / Dock drag-and-drop
+app.on('open-file', (event, filePath) => {
+  event.preventDefault();
+  openFilePathInApp(filePath);
+  if (app.isReady() && BrowserWindow.getAllWindows().length === 0) {
+    createWindow();
+  }
+});
+
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.venkat.mynotepad');
+}
 
 app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
+
+  setupMacApplicationMenu();
 
   for (const filePath of extractFilePathsFromArgv(process.argv)) {
     try {

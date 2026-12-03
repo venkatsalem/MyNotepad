@@ -51,13 +51,13 @@ npm run dev
 npm start
 ```
 
-### Package Windows Executable
+### Package App (Windows & macOS)
 
 ```bash
 npm run package
 ```
 
-Outputs `release/MyNotepad-win32-x64/MyNotepad.exe`.
+Packages for your current OS and CPU architecture into `release/` (e.g. `release/MyNotepad-win32-x64/MyNotepad.exe` on Windows or `release/MyNotepad-darwin-arm64/MyNotepad.app` on Apple Silicon macOS). You can also run `npm run package:mac` or `npm run package:win`.
 
 ### Create Desktop & Start Menu Shortcuts (Windows)
 

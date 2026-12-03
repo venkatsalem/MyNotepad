@@ -34,11 +34,31 @@ import {
 } from '../shared/languages';
 import {
   EditorTab,
+  LineEnding,
   LoadedFilePayload,
   TabAlignment,
   ThemePreference,
   UiStyle
 } from '../shared/types';
+
+const PLATFORM: string =
+  typeof window !== 'undefined' && window.myNotepad?.platform
+    ? window.myNotepad.platform
+    : typeof navigator !== 'undefined' && /mac/i.test(navigator.platform)
+      ? 'darwin'
+      : 'win32';
+
+const IS_MAC = PLATFORM === 'darwin';
+const IS_WINDOWS = PLATFORM === 'win32';
+const DEFAULT_EOL: LineEnding = IS_WINDOWS ? 'CRLF' : 'LF';
+const MOD_LABEL = IS_MAC ? '⌘' : 'Ctrl+';
+const SHIFT_MOD_LABEL = IS_MAC ? '⇧⌘' : 'Ctrl+Shift+';
+const ALT_LABEL = IS_MAC ? '⌥' : 'Alt+';
+const REVEAL_LABEL = IS_MAC
+  ? 'Reveal in Finder'
+  : IS_WINDOWS
+    ? 'Reveal in Explorer'
+    : 'Show in File Manager';
 
 function makeTabId(): string {
   return `tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -47,6 +67,9 @@ function makeTabId(): string {
 type FontFamilyPreset =
   | 'auto'
   | 'jetbrains'
+  | 'sfmono'
+  | 'menlo'
+  | 'monaco'
   | 'consolas'
   | 'cascadia'
   | 'courier'
@@ -56,34 +79,63 @@ const FONT_FAMILY_OPTIONS: Array<{
   id: FontFamilyPreset;
   label: string;
   css: string | null;
-}> = [
-  { id: 'auto', label: 'Style Default (JetBrains Mono / Consolas)', css: null },
-  {
-    id: 'jetbrains',
-    label: 'JetBrains Mono (Bundled)',
-    css: "'JetBrains Mono', Consolas, 'Courier New', monospace"
-  },
-  {
-    id: 'consolas',
-    label: 'Consolas',
-    css: "Consolas, 'Courier New', monospace"
-  },
-  {
-    id: 'cascadia',
-    label: 'Cascadia Mono',
-    css: "'Cascadia Mono', Consolas, monospace"
-  },
-  {
-    id: 'courier',
-    label: 'Courier New',
-    css: "'Courier New', Courier, monospace"
-  },
-  {
-    id: 'lucida',
-    label: 'Lucida Console',
-    css: "'Lucida Console', Consolas, monospace"
-  }
-];
+}> = IS_MAC
+  ? [
+      { id: 'auto', label: 'Style Default (JetBrains Mono / Menlo)', css: null },
+      {
+        id: 'jetbrains',
+        label: 'JetBrains Mono (Bundled)',
+        css: "'JetBrains Mono', Menlo, Monaco, 'Courier New', monospace"
+      },
+      {
+        id: 'sfmono',
+        label: 'SF Mono',
+        css: "'SF Mono', Menlo, Monaco, monospace"
+      },
+      {
+        id: 'menlo',
+        label: 'Menlo',
+        css: "Menlo, Monaco, 'Courier New', monospace"
+      },
+      {
+        id: 'monaco',
+        label: 'Monaco',
+        css: "Monaco, Menlo, 'Courier New', monospace"
+      },
+      {
+        id: 'courier',
+        label: 'Courier New',
+        css: "'Courier New', Courier, monospace"
+      }
+    ]
+  : [
+      { id: 'auto', label: 'Style Default (JetBrains Mono / Consolas)', css: null },
+      {
+        id: 'jetbrains',
+        label: 'JetBrains Mono (Bundled)',
+        css: "'JetBrains Mono', Consolas, 'Courier New', monospace"
+      },
+      {
+        id: 'consolas',
+        label: 'Consolas',
+        css: "Consolas, 'Courier New', monospace"
+      },
+      {
+        id: 'cascadia',
+        label: 'Cascadia Mono',
+        css: "'Cascadia Mono', Consolas, monospace"
+      },
+      {
+        id: 'courier',
+        label: 'Courier New',
+        css: "'Courier New', Courier, monospace"
+      },
+      {
+        id: 'lucida',
+        label: 'Lucida Console',
+        css: "'Lucida Console', Consolas, monospace"
+      }
+    ];
 
 const BUNDLED_FONT_FAMILIES = new Set(['jetbrains mono']);
 
@@ -99,7 +151,7 @@ const FONT_WEIGHT_OPTIONS: Array<{ id: FontWeightOption; label: string }> = [
 ];
 
 function isLikelyMonospaceFont(fontCss: string): boolean {
-  return /(?:mono|code|consolas|console|courier|inconsolata|cousine|recursive|sono|vt323|silkscreen|fixed|terminal)/i.test(
+  return /(?:mono|code|consolas|console|courier|menlo|monaco|inconsolata|cousine|recursive|sono|vt323|silkscreen|fixed|terminal)/i.test(
     fontCss
   );
 }
@@ -272,17 +324,23 @@ export const App: React.FC = () => {
   }, []);
 
   const resolvedFontFamily = useMemo(() => {
+    const fallback = IS_MAC
+      ? "Menlo, Monaco, 'Courier New', monospace"
+      : "Consolas, 'Courier New', monospace";
     if (fontFamilyPref.startsWith('google:')) {
       const name = fontFamilyPref.slice('google:'.length).replace(/['"]/g, '');
       if (name) {
-        return `'${name}', Consolas, 'Courier New', monospace`;
+        return `'${name}', ${fallback}`;
       }
     }
     const chosen = FONT_FAMILY_OPTIONS.find((f) => f.id === fontFamilyPref);
     if (chosen?.css) return chosen.css;
-    return uiStyle === 'classic'
-      ? "Consolas, 'Courier New', 'JetBrains Mono', monospace"
-      : "'JetBrains Mono', Consolas, 'Courier New', monospace";
+    if (uiStyle === 'classic') {
+      return IS_MAC
+        ? "Menlo, Monaco, 'JetBrains Mono', monospace"
+        : "Consolas, 'Courier New', 'JetBrains Mono', monospace";
+    }
+    return `'JetBrains Mono', ${fallback}`;
   }, [fontFamilyPref, uiStyle]);
 
   useEffect(() => {
@@ -339,7 +397,9 @@ export const App: React.FC = () => {
         const existing = next.find(
           (t) =>
             t.filePath &&
-            t.filePath.toLowerCase() === file.filePath.toLowerCase()
+            (IS_WINDOWS
+              ? t.filePath.toLowerCase() === file.filePath.toLowerCase()
+              : t.filePath === file.filePath)
         );
         if (existing) {
           targetId = existing.id;
@@ -414,7 +474,7 @@ export const App: React.FC = () => {
           filePath: null,
           content: '',
           language: 'plaintext',
-          eol: 'CRLF',
+          eol: DEFAULT_EOL,
           dirty: false
         };
         restoredTabs = [fresh];
@@ -478,7 +538,7 @@ export const App: React.FC = () => {
         filePath: null,
         content: '',
         language: 'plaintext',
-        eol: 'CRLF',
+        eol: DEFAULT_EOL,
         dirty: false
       };
       setActiveTabId(fresh.id);
@@ -546,7 +606,7 @@ export const App: React.FC = () => {
           filePath: null,
           content: '',
           language: 'plaintext',
-          eol: 'CRLF',
+          eol: DEFAULT_EOL,
           dirty: false
         };
         setActiveTabId(fresh.id);
@@ -574,11 +634,15 @@ export const App: React.FC = () => {
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const ctrl = e.ctrlKey || e.metaKey;
-      if (ctrl && e.key.toLowerCase() === 'f') {
+      const mod = IS_MAC ? e.metaKey : e.ctrlKey;
+      const key = e.key.toLowerCase();
+      if (mod && e.altKey && key === 'f') {
+        e.preventDefault();
+        openFindBarRef.current(true);
+      } else if (mod && !e.altKey && key === 'f') {
         e.preventDefault();
         openFindBarRef.current(false);
-      } else if (ctrl && e.key.toLowerCase() === 'h') {
+      } else if (e.ctrlKey && !e.metaKey && key === 'h') {
         e.preventDefault();
         openFindBarRef.current(true);
       } else if (e.key === 'F3') {
@@ -589,25 +653,25 @@ export const App: React.FC = () => {
         setFindOpen(false);
         findDecorationsRef.current?.clear();
         editorRef.current?.focus();
-      } else if (ctrl && e.key.toLowerCase() === 'n') {
+      } else if (mod && key === 'n') {
         e.preventDefault();
         handleNewTab();
-      } else if (ctrl && e.key.toLowerCase() === 'o') {
+      } else if (mod && key === 'o') {
         e.preventDefault();
         void handleOpenFiles();
-      } else if (ctrl && e.shiftKey && e.key.toLowerCase() === 's') {
+      } else if (mod && e.shiftKey && key === 's') {
         e.preventDefault();
         const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
         if (cur) void saveTab(cur, true);
-      } else if (ctrl && e.key.toLowerCase() === 's') {
+      } else if (mod && key === 's') {
         e.preventDefault();
         const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
         if (cur) void saveTab(cur, false);
-      } else if (ctrl && e.key.toLowerCase() === 'w') {
+      } else if (mod && !e.shiftKey && key === 'w') {
         e.preventDefault();
         const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
         if (cur) requestCloseTab(cur);
-      } else if (ctrl && e.key === 'Tab') {
+      } else if (e.ctrlKey && e.key === 'Tab') {
         e.preventDefault();
         const list = tabsRef.current;
         if (list.length < 2) return;
@@ -615,7 +679,7 @@ export const App: React.FC = () => {
         const dir = e.shiftKey ? -1 : 1;
         const next = list[(idx + dir + list.length) % list.length];
         setActiveTabId(next.id);
-      } else if (e.altKey && e.key.toLowerCase() === 'z') {
+      } else if (e.altKey && !e.metaKey && !e.ctrlKey && key === 'z') {
         e.preventDefault();
         setWordWrap((v) => !v);
       }
@@ -922,7 +986,12 @@ export const App: React.FC = () => {
         if (files.length === 0) return;
         void Promise.all(
           files.map(async (f) => {
-            const p = (f as File & { path?: string }).path;
+            let p = '';
+            try {
+              p = window.myNotepad.getPathForFile(f);
+            } catch {
+              p = (f as File & { path?: string }).path ?? '';
+            }
             if (!p) return null;
             try {
               return await window.myNotepad.readFile(p);
@@ -943,14 +1012,14 @@ export const App: React.FC = () => {
           <button
             className="tool-btn"
             onClick={handleNewTab}
-            title="New Tab (Ctrl+N)"
+            title={`New Tab (${MOD_LABEL}N)`}
           >
             <FilePlus size={14} /> New
           </button>
           <button
             className="tool-btn"
             onClick={() => void handleOpenFiles()}
-            title="Open File(s) (Ctrl+O)"
+            title={`Open File(s) (${MOD_LABEL}O)`}
           >
             <FolderOpen size={14} /> Open
           </button>
@@ -958,7 +1027,7 @@ export const App: React.FC = () => {
             className={`tool-btn ${activeTab?.dirty ? 'primary-dirty' : ''}`}
             disabled={!activeTab}
             onClick={() => activeTab && void saveTab(activeTab, false)}
-            title="Save (Ctrl+S)"
+            title={`Save (${MOD_LABEL}S)`}
           >
             <Save size={14} /> Save
           </button>
@@ -966,7 +1035,7 @@ export const App: React.FC = () => {
             className="tool-btn"
             disabled={!activeTab}
             onClick={() => activeTab && void saveTab(activeTab, true)}
-            title="Save As... (Ctrl+Shift+S)"
+            title={`Save As... (${SHIFT_MOD_LABEL}S)`}
           >
             <SaveAll size={14} /> Save As
           </button>
@@ -976,14 +1045,14 @@ export const App: React.FC = () => {
           <button
             className="tool-btn"
             onClick={() => editorRef.current?.trigger('toolbar', 'undo', null)}
-            title="Undo (Ctrl+Z)"
+            title={`Undo (${MOD_LABEL}Z)`}
           >
             <Undo2 size={14} />
           </button>
           <button
             className="tool-btn"
             onClick={() => editorRef.current?.trigger('toolbar', 'redo', null)}
-            title="Redo (Ctrl+Y)"
+            title={IS_MAC ? 'Redo (⇧⌘Z)' : 'Redo (Ctrl+Y)'}
           >
             <Redo2 size={14} />
           </button>
@@ -993,14 +1062,14 @@ export const App: React.FC = () => {
           <button
             className={`tool-btn ${findOpen && !showReplace ? 'active' : ''}`}
             onClick={() => openFindBar(false)}
-            title="Find (Ctrl+F)"
+            title={`Find (${MOD_LABEL}F)`}
           >
             <Search size={14} /> Find
           </button>
           <button
             className={`tool-btn ${findOpen && showReplace ? 'active' : ''}`}
             onClick={() => openFindBar(true)}
-            title="Replace (Ctrl+H)"
+            title={IS_MAC ? 'Replace (⌥⌘F)' : 'Replace (Ctrl+H)'}
           >
             <Replace size={14} /> Replace
           </button>
@@ -1010,7 +1079,7 @@ export const App: React.FC = () => {
           <button
             className={`tool-btn ${wordWrap ? 'active' : ''}`}
             onClick={() => setWordWrap((v) => !v)}
-            title="Toggle Word Wrap (Alt+Z)"
+            title={`Toggle Word Wrap (${ALT_LABEL}Z)`}
           >
             <WrapText size={14} /> Wrap
           </button>
@@ -1184,7 +1253,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="tab-close-btn"
-                  title="Close Tab (Ctrl+W)"
+                  title={`Close Tab (${MOD_LABEL}W)`}
                   onClick={(e) => {
                     e.stopPropagation();
                     requestCloseTab(tab);
@@ -1199,7 +1268,7 @@ export const App: React.FC = () => {
         <button
           type="button"
           className="new-tab-btn"
-          title="New Tab (Ctrl+N)"
+          title={`New Tab (${MOD_LABEL}N)`}
           onClick={handleNewTab}
         >
           <Plus size={15} />
@@ -1381,9 +1450,18 @@ export const App: React.FC = () => {
               editor.addCommand(m.KeyMod.CtrlCmd | m.KeyCode.KeyF, () => {
                 openFindBarRef.current(false);
               });
-              editor.addCommand(m.KeyMod.CtrlCmd | m.KeyCode.KeyH, () => {
-                openFindBarRef.current(true);
-              });
+              if (IS_MAC) {
+                editor.addCommand(
+                  m.KeyMod.CtrlCmd | m.KeyMod.Alt | m.KeyCode.KeyF,
+                  () => {
+                    openFindBarRef.current(true);
+                  }
+                );
+              } else {
+                editor.addCommand(m.KeyMod.CtrlCmd | m.KeyCode.KeyH, () => {
+                  openFindBarRef.current(true);
+                });
+              }
               editor.addCommand(m.KeyCode.F3, () => {
                 navigateMatchRef.current(1);
               });
@@ -1591,7 +1669,7 @@ export const App: React.FC = () => {
               setTabMenu(null);
             }}
           >
-            <FolderOpen size={13} /> Reveal in Explorer
+            <FolderOpen size={13} /> {REVEAL_LABEL}
           </button>
         </div>
       )}

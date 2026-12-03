@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import {
   LineEnding,
   LoadedFilePayload,
@@ -12,6 +12,8 @@ export interface SaveFileResult {
 }
 
 export interface MyNotepadApi {
+  platform: NodeJS.Platform;
+  getPathForFile: (file: File) => string;
   getInitialFiles: () => Promise<LoadedFilePayload[]>;
   openFilesDialog: () => Promise<LoadedFilePayload[]>;
   readFile: (filePath: string) => Promise<LoadedFilePayload>;
@@ -37,6 +39,8 @@ export interface MyNotepadApi {
 }
 
 const api: MyNotepadApi = {
+  platform: process.platform,
+  getPathForFile: (file) => webUtils.getPathForFile(file),
   getInitialFiles: () => ipcRenderer.invoke('notepad:getInitialFiles'),
   openFilesDialog: () => ipcRenderer.invoke('dialog:openFiles'),
   readFile: (filePath) => ipcRenderer.invoke('file:read', filePath),
