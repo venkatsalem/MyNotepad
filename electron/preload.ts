@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import {
+  FileStatInfo,
   LineEnding,
   LoadedFilePayload,
   SessionStatePayload
@@ -9,6 +10,8 @@ export interface SaveFileResult {
   filePath: string;
   title: string;
   language: string;
+  mtimeMs?: number;
+  size?: number;
 }
 
 export interface MyNotepadApi {
@@ -17,6 +20,8 @@ export interface MyNotepadApi {
   getInitialFiles: () => Promise<LoadedFilePayload[]>;
   openFilesDialog: () => Promise<LoadedFilePayload[]>;
   readFile: (filePath: string) => Promise<LoadedFilePayload>;
+  statFiles: (filePaths: string[]) => Promise<FileStatInfo[]>;
+  setWatchedPaths: (filePaths: string[]) => Promise<void>;
   writeFile: (
     filePath: string,
     content: string,
@@ -36,6 +41,10 @@ export interface MyNotepadApi {
   onOpenFileFromShell: (
     callback: (file: LoadedFilePayload) => void
   ) => () => void;
+  onDiskFilesChanged: (
+    callback: (filePaths: string[]) => void
+  ) => () => void;
+  onWindowFocused: (callback: () => void) => () => void;
 }
 
 const api: MyNotepadApi = {
@@ -44,6 +53,8 @@ const api: MyNotepadApi = {
   getInitialFiles: () => ipcRenderer.invoke('notepad:getInitialFiles'),
   openFilesDialog: () => ipcRenderer.invoke('dialog:openFiles'),
   readFile: (filePath) => ipcRenderer.invoke('file:read', filePath),
+  statFiles: (filePaths) => ipcRenderer.invoke('file:statMany', filePaths),
+  setWatchedPaths: (filePaths) => ipcRenderer.invoke('watch:setPaths', filePaths),
   writeFile: (filePath, content, eol) =>
     ipcRenderer.invoke('file:write', filePath, content, eol),
   saveFileDialog: (defaultName, content, eol) =>
@@ -62,6 +73,21 @@ const api: MyNotepadApi = {
     ipcRenderer.on('notepad:open-file', handler);
     return () => {
       ipcRenderer.removeListener('notepad:open-file', handler);
+    };
+  },
+  onDiskFilesChanged: (callback) => {
+    const handler = (_e: Electron.IpcRendererEvent, filePaths: string[]) =>
+      callback(filePaths);
+    ipcRenderer.on('notepad:disk-files-changed', handler);
+    return () => {
+      ipcRenderer.removeListener('notepad:disk-files-changed', handler);
+    };
+  },
+  onWindowFocused: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on('notepad:window-focused', handler);
+    return () => {
+      ipcRenderer.removeListener('notepad:window-focused', handler);
     };
   }
 };

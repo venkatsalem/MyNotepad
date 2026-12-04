@@ -26,6 +26,7 @@ A minimalist, Notepad++-inspired multi-tab text and code editor built with **Ele
 | New Tab | `Ctrl+N` |
 | Open File(s) | `Ctrl+O` |
 | Save / Save As | `Ctrl+S` / `Ctrl+Shift+S` |
+| Reload from Disk | `F5` |
 | Close Tab | `Ctrl+W` (or Middle-Click tab) |
 | Switch Tabs | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 | Find / Replace | `Ctrl+F` / `Ctrl+H` |

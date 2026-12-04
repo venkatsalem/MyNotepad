@@ -18,6 +18,7 @@ import { promisify } from 'util';
 const execFileAsync = promisify(execFile);
 import {
   EditorTab,
+  FileStatInfo,
   LineEnding,
   LoadedFilePayload,
   SessionStatePayload
@@ -26,6 +27,114 @@ import { detectLanguage } from './language';
 
 let mainWindow: BrowserWindow | null = null;
 const pendingInitialFiles: LoadedFilePayload[] = [];
+
+const IS_WIN = process.platform === 'win32';
+const normalizeWatchPath = (p: string): string => {
+  const resolved = path.resolve(p);
+  return IS_WIN ? resolved.toLowerCase() : resolved;
+};
+
+const dirWatchers = new Map<string, fs.FSWatcher>();
+const watchedFilesByDir = new Map<string, Map<string, string>>();
+const selfWriteUntil = new Map<string, number>();
+let pendingChangedPaths = new Set<string>();
+let watchDebounceTimer: NodeJS.Timeout | null = null;
+
+function markSelfWrite(filePath: string): void {
+  selfWriteUntil.set(normalizeWatchPath(filePath), Date.now() + 1200);
+}
+
+function flushWatchedChanges(): void {
+  watchDebounceTimer = null;
+  if (pendingChangedPaths.size === 0) return;
+  const paths = Array.from(pendingChangedPaths);
+  pendingChangedPaths.clear();
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading()) {
+    mainWindow.webContents.send('notepad:disk-files-changed', paths);
+  }
+}
+
+function scheduleWatchedChange(filePath: string): void {
+  const until = selfWriteUntil.get(normalizeWatchPath(filePath)) ?? 0;
+  if (Date.now() < until) return;
+  pendingChangedPaths.add(filePath);
+  if (watchDebounceTimer) clearTimeout(watchDebounceTimer);
+  watchDebounceTimer = setTimeout(flushWatchedChanges, 250);
+}
+
+function updateWatchedPaths(filePaths: string[]): void {
+  const nextByDir = new Map<string, Map<string, string>>();
+  for (const rawPath of filePaths) {
+    if (!rawPath) continue;
+    const resolved = path.resolve(rawPath);
+    const dir = path.dirname(resolved);
+    const dirKey = IS_WIN ? dir.toLowerCase() : dir;
+    const baseKey = IS_WIN ? path.basename(resolved).toLowerCase() : path.basename(resolved);
+    let files = nextByDir.get(dirKey);
+    if (!files) {
+      files = new Map<string, string>();
+      nextByDir.set(dirKey, files);
+    }
+    files.set(baseKey, resolved);
+  }
+
+  for (const [dirKey, watcher] of dirWatchers.entries()) {
+    if (!nextByDir.has(dirKey)) {
+      watcher.close();
+      dirWatchers.delete(dirKey);
+      watchedFilesByDir.delete(dirKey);
+    }
+  }
+
+  for (const [dirKey, files] of nextByDir.entries()) {
+    watchedFilesByDir.set(dirKey, files);
+    if (dirWatchers.has(dirKey)) continue;
+    const firstFile = files.values().next().value as string | undefined;
+    if (!firstFile) continue;
+    const actualDir = path.dirname(firstFile);
+    try {
+      const watcher = fs.watch(actualDir, (_eventType, filename) => {
+        const tracked = watchedFilesByDir.get(dirKey);
+        if (!tracked) return;
+        if (filename) {
+          const nameKey = IS_WIN ? filename.toString().toLowerCase() : filename.toString();
+          const matchedPath = tracked.get(nameKey);
+          if (matchedPath) {
+            scheduleWatchedChange(matchedPath);
+          }
+        } else {
+          for (const p of tracked.values()) {
+            scheduleWatchedChange(p);
+          }
+        }
+      });
+      watcher.on('error', () => {
+        watcher.close();
+        dirWatchers.delete(dirKey);
+      });
+      dirWatchers.set(dirKey, watcher);
+    } catch {
+      // Directory may not exist or watching may not be supported (e.g. network mount)
+    }
+  }
+}
+
+function closeAllWatchers(): void {
+  if (watchDebounceTimer) {
+    clearTimeout(watchDebounceTimer);
+    watchDebounceTimer = null;
+  }
+  for (const watcher of dirWatchers.values()) {
+    try {
+      watcher.close();
+    } catch {
+      // ignore
+    }
+  }
+  dirWatchers.clear();
+  watchedFilesByDir.clear();
+  pendingChangedPaths.clear();
+}
 
 function isLocalPortOpen(port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -294,6 +403,7 @@ function applyEol(text: string, eol: LineEnding): string {
 }
 
 function readLoadedFile(targetPath: string): LoadedFilePayload {
+  const stat = fs.statSync(targetPath);
   const raw = fs.readFileSync(targetPath, 'utf8');
   const content = raw.startsWith('\uFEFF') ? raw.slice(1) : raw;
   return {
@@ -301,7 +411,9 @@ function readLoadedFile(targetPath: string): LoadedFilePayload {
     title: path.basename(targetPath),
     content,
     language: detectLanguage(targetPath),
-    eol: detectEol(content)
+    eol: detectEol(content),
+    mtimeMs: stat.mtimeMs,
+    size: stat.size
   };
 }
 
@@ -636,6 +748,11 @@ function createWindow(): void {
     if (saveTimer) clearTimeout(saveTimer);
     persistBounds();
   });
+  win.on('focus', () => {
+    if (!win.isDestroyed() && !win.webContents.isLoading()) {
+      win.webContents.send('notepad:window-focused');
+    }
+  });
   win.on('closed', () => {
     if (mainWindow === win) mainWindow = null;
   });
@@ -731,14 +848,42 @@ app.whenReady().then(() => {
     return readLoadedFile(filePath);
   });
 
+  ipcMain.handle('file:statMany', (_e, filePaths: string[]): FileStatInfo[] => {
+    const unique = Array.from(new Set(filePaths.filter(Boolean)));
+    return unique.map((filePath) => {
+      try {
+        const stat = fs.statSync(filePath);
+        if (!stat.isFile()) {
+          return { filePath, exists: false, mtimeMs: 0, size: 0 };
+        }
+        return {
+          filePath,
+          exists: true,
+          mtimeMs: stat.mtimeMs,
+          size: stat.size
+        };
+      } catch {
+        return { filePath, exists: false, mtimeMs: 0, size: 0 };
+      }
+    });
+  });
+
+  ipcMain.handle('watch:setPaths', (_e, filePaths: string[]) => {
+    updateWatchedPaths(filePaths);
+  });
+
   ipcMain.handle(
     'file:write',
     (_e, filePath: string, content: string, eol: LineEnding) => {
+      markSelfWrite(filePath);
       fs.writeFileSync(filePath, applyEol(content, eol), 'utf8');
+      const stat = fs.statSync(filePath);
       return {
         filePath,
         title: path.basename(filePath),
-        language: detectLanguage(filePath)
+        language: detectLanguage(filePath),
+        mtimeMs: stat.mtimeMs,
+        size: stat.size
       };
     }
   );
@@ -758,11 +903,15 @@ app.whenReady().then(() => {
             defaultPath: defaultName
           });
       if (res.canceled || !res.filePath) return null;
+      markSelfWrite(res.filePath);
       fs.writeFileSync(res.filePath, applyEol(content, eol), 'utf8');
+      const stat = fs.statSync(res.filePath);
       return {
         filePath: res.filePath,
         title: path.basename(res.filePath),
-        language: detectLanguage(res.filePath)
+        language: detectLanguage(res.filePath),
+        mtimeMs: stat.mtimeMs,
+        size: stat.size
       };
     }
   );
@@ -802,6 +951,10 @@ app.whenReady().then(() => {
       createWindow();
     }
   });
+});
+
+app.on('will-quit', () => {
+  closeAllWatchers();
 });
 
 app.on('window-all-closed', () => {

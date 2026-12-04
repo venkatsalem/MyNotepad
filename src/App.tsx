@@ -18,6 +18,7 @@ import {
   Pencil,
   Plus,
   Redo2,
+  RefreshCw,
   Replace,
   Save,
   SaveAll,
@@ -163,6 +164,32 @@ function nextUntitledTitle(existingTabs: EditorTab[]): string {
   return `Untitled-${n}`;
 }
 
+interface DiskSnapshot {
+  filePath: string;
+  mtimeMs: number;
+  size: number;
+  diskContent: string;
+  eol: LineEnding;
+  dismissedSignature?: string;
+}
+
+type DiskChangePrompt =
+  | {
+      kind: 'modified';
+      tabId: string;
+      signature: string;
+      diskLoaded: LoadedFilePayload;
+    }
+  | {
+      kind: 'manual-confirm';
+      tabId: string;
+      diskLoaded: LoadedFilePayload;
+    }
+  | {
+      kind: 'missing';
+      tabId: string;
+    };
+
 export const App: React.FC = () => {
   const [themePref, setThemePref] = useState<ThemePreference>(() => {
     const saved = localStorage.getItem('mynotepad.theme');
@@ -222,6 +249,7 @@ export const App: React.FC = () => {
     tab: EditorTab;
   } | null>(null);
   const [closePromptTab, setClosePromptTab] = useState<EditorTab | null>(null);
+  const [diskPromptQueue, setDiskPromptQueue] = useState<DiskChangePrompt[]>([]);
   const [showSettings, setShowSettings] = useState(false);
   const [draggedTabId, setDraggedTabId] = useState<string | null>(null);
   const [dragOverInfo, setDragOverInfo] = useState<{
@@ -253,6 +281,10 @@ export const App: React.FC = () => {
   const findDecorationsRef = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const currentMatchIdxRef = useRef<number>(-1);
   currentMatchIdxRef.current = currentMatchIdx;
+  const diskSnapshotRef = useRef<Map<string, DiskSnapshot>>(new Map());
+  const suppressModelChangeRef = useRef(false);
+  const isCheckingDiskRef = useRef(false);
+  const recheckDiskQueuedRef = useRef(false);
 
   tabsRef.current = tabs;
   activeTabIdRef.current = activeTabId;
@@ -386,64 +418,92 @@ export const App: React.FC = () => {
     void window.myNotepad.setTitle(`${prefix}${activeTab.title}${suffix} — MyNotepad`);
   }, [activeTab?.id, activeTab?.title, activeTab?.filePath, activeTab?.dirty]);
 
-  // Open loaded file payload(s) into tabs, deduplicating by filePath
-  const openLoadedFiles = useCallback((files: LoadedFilePayload[]) => {
-    if (files.length === 0) return;
-    setTabs((prev) => {
-      const next = [...prev];
-      let targetId = activeTabIdRef.current;
-
-      for (const file of files) {
-        const existing = next.find(
-          (t) =>
-            t.filePath &&
-            (IS_WINDOWS
-              ? t.filePath.toLowerCase() === file.filePath.toLowerCase()
-              : t.filePath === file.filePath)
-        );
-        if (existing) {
-          targetId = existing.id;
-          continue;
-        }
-        // Replace single clean empty Untitled tab on file open for neatness
-        if (
-          next.length === 1 &&
-          !next[0].filePath &&
-          !next[0].dirty &&
-          next[0].content === ''
-        ) {
-          const oldId = next[0].id;
-          disposeMonacoModel(oldId);
-          const tab: EditorTab = {
-            id: makeTabId(),
-            title: file.title,
-            filePath: file.filePath,
-            content: file.content,
-            language: file.language,
-            eol: file.eol,
-            dirty: false
-          };
-          next[0] = tab;
-          targetId = tab.id;
-        } else {
-          const tab: EditorTab = {
-            id: makeTabId(),
-            title: file.title,
-            filePath: file.filePath,
-            content: file.content,
-            language: file.language,
-            eol: file.eol,
-            dirty: false
-          };
-          next.push(tab);
-          targetId = tab.id;
-        }
+  const recordDiskSnapshot = useCallback(
+    (
+      tabId: string,
+      info: {
+        filePath: string;
+        content: string;
+        eol: LineEnding;
+        mtimeMs?: number;
+        size?: number;
       }
+    ) => {
+      diskSnapshotRef.current.set(tabId, {
+        filePath: info.filePath,
+        mtimeMs: info.mtimeMs ?? 0,
+        size: info.size ?? 0,
+        diskContent: info.content,
+        eol: info.eol
+      });
+    },
+    []
+  );
 
-      if (targetId) setActiveTabId(targetId);
-      return next;
-    });
-  }, []);
+  // Open loaded file payload(s) into tabs, deduplicating by filePath
+  const openLoadedFiles = useCallback(
+    (files: LoadedFilePayload[]) => {
+      if (files.length === 0) return;
+      setTabs((prev) => {
+        const next = [...prev];
+        let targetId = activeTabIdRef.current;
+
+        for (const file of files) {
+          const existing = next.find(
+            (t) =>
+              t.filePath &&
+              (IS_WINDOWS
+                ? t.filePath.toLowerCase() === file.filePath.toLowerCase()
+                : t.filePath === file.filePath)
+          );
+          if (existing) {
+            targetId = existing.id;
+            continue;
+          }
+          // Replace single clean empty Untitled tab on file open for neatness
+          if (
+            next.length === 1 &&
+            !next[0].filePath &&
+            !next[0].dirty &&
+            next[0].content === ''
+          ) {
+            const oldId = next[0].id;
+            disposeMonacoModel(oldId);
+            diskSnapshotRef.current.delete(oldId);
+            const tab: EditorTab = {
+              id: makeTabId(),
+              title: file.title,
+              filePath: file.filePath,
+              content: file.content,
+              language: file.language,
+              eol: file.eol,
+              dirty: false
+            };
+            recordDiskSnapshot(tab.id, file);
+            next[0] = tab;
+            targetId = tab.id;
+          } else {
+            const tab: EditorTab = {
+              id: makeTabId(),
+              title: file.title,
+              filePath: file.filePath,
+              content: file.content,
+              language: file.language,
+              eol: file.eol,
+              dirty: false
+            };
+            recordDiskSnapshot(tab.id, file);
+            next.push(tab);
+            targetId = tab.id;
+          }
+        }
+
+        if (targetId) setActiveTabId(targetId);
+        return next;
+      });
+    },
+    [recordDiskSnapshot]
+  );
 
   const disposeMonacoModel = (tabId: string) => {
     const m = monacoRef.current;
@@ -453,6 +513,205 @@ export const App: React.FC = () => {
       .find((mod) => mod.uri.path.endsWith(`/${tabId}`) || mod.uri.toString() === tabId);
     if (model) model.dispose();
   };
+
+  const applyReloadedFileToTab = useCallback(
+    (tabId: string, loaded: LoadedFilePayload) => {
+      const m = monacoRef.current;
+      const ed = editorRef.current;
+      if (m) {
+        const model = m.editor
+          .getModels()
+          .find(
+            (mod) =>
+              mod.uri.path.endsWith(`/${tabId}`) || mod.uri.toString() === tabId
+          );
+        if (model) {
+          const isCurrentActive =
+            activeTabIdRef.current === tabId && ed?.getModel() === model;
+          const viewState = isCurrentActive ? ed.saveViewState() : null;
+          suppressModelChangeRef.current = true;
+          try {
+            if (model.getValue() !== loaded.content) {
+              model.setValue(loaded.content);
+            }
+            m.editor.setModelLanguage(model, loaded.language);
+          } finally {
+            suppressModelChangeRef.current = false;
+          }
+          if (isCurrentActive && viewState) {
+            ed.restoreViewState(viewState);
+          }
+        }
+      }
+
+      recordDiskSnapshot(tabId, loaded);
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                title: loaded.title,
+                filePath: loaded.filePath,
+                content: loaded.content,
+                language: loaded.language,
+                eol: loaded.eol,
+                dirty: false
+              }
+            : t
+        )
+      );
+
+      if (activeTabIdRef.current === tabId && ed) {
+        requestAnimationFrame(() => {
+          const pos = ed.getPosition();
+          const sel = ed.getSelection();
+          const model = ed.getModel();
+          const selected =
+            sel && model ? model.getValueInRange(sel).length : 0;
+          setCursorPos({
+            line: pos?.lineNumber ?? 1,
+            column: pos?.column ?? 1,
+            selected
+          });
+        });
+      }
+    },
+    [recordDiskSnapshot]
+  );
+
+  const enqueueDiskPrompt = useCallback((prompt: DiskChangePrompt) => {
+    setDiskPromptQueue((prev) => {
+      const idx = prev.findIndex((p) => p.tabId === prompt.tabId);
+      if (idx === -1) return [...prev, prompt];
+      const next = [...prev];
+      next[idx] = prompt;
+      return next;
+    });
+  }, []);
+
+  const checkFilesOnDisk = useCallback(
+    async (targetPaths?: string[]) => {
+      if (isCheckingDiskRef.current) {
+        recheckDiskQueuedRef.current = true;
+        return;
+      }
+      isCheckingDiskRef.current = true;
+      try {
+        const currentTabs = tabsRef.current.filter((t) => Boolean(t.filePath));
+        const filterSet = targetPaths
+          ? new Set(
+              targetPaths.map((p) => (IS_WINDOWS ? p.toLowerCase() : p))
+            )
+          : null;
+        const candidateTabs = filterSet
+          ? currentTabs.filter(
+              (t) =>
+                t.filePath &&
+                filterSet.has(
+                  IS_WINDOWS ? t.filePath.toLowerCase() : t.filePath
+                )
+            )
+          : currentTabs;
+
+        if (candidateTabs.length === 0) return;
+
+        const stats = await window.myNotepad.statFiles(
+          candidateTabs.map((t) => t.filePath!)
+        );
+        const statByPath = new Map(
+          stats.map((s) => [
+            IS_WINDOWS ? s.filePath.toLowerCase() : s.filePath,
+            s
+          ])
+        );
+
+        for (const tab of candidateTabs) {
+          if (!tab.filePath) continue;
+          const key = IS_WINDOWS ? tab.filePath.toLowerCase() : tab.filePath;
+          const st = statByPath.get(key);
+          if (!st) continue;
+          const snap = diskSnapshotRef.current.get(tab.id);
+
+          if (!st.exists) {
+            if (snap?.dismissedSignature === 'missing') continue;
+            enqueueDiskPrompt({ kind: 'missing', tabId: tab.id });
+            continue;
+          }
+
+          if (
+            snap &&
+            snap.mtimeMs === st.mtimeMs &&
+            snap.size === st.size
+          ) {
+            continue;
+          }
+
+          try {
+            const loaded = await window.myNotepad.readFile(tab.filePath);
+            const curSnap = diskSnapshotRef.current.get(tab.id);
+            if (
+              curSnap &&
+              loaded.content === curSnap.diskContent &&
+              loaded.eol === curSnap.eol
+            ) {
+              curSnap.mtimeMs = loaded.mtimeMs ?? st.mtimeMs;
+              curSnap.size = loaded.size ?? st.size;
+              continue;
+            }
+            if (
+              !tab.dirty &&
+              loaded.content === tab.content &&
+              loaded.eol === tab.eol
+            ) {
+              recordDiskSnapshot(tab.id, loaded);
+              continue;
+            }
+
+            const signature = `${loaded.mtimeMs ?? st.mtimeMs}:${loaded.size ?? st.size}:${loaded.content.length}`;
+            if (curSnap?.dismissedSignature === signature) continue;
+
+            enqueueDiskPrompt({
+              kind: 'modified',
+              tabId: tab.id,
+              signature,
+              diskLoaded: loaded
+            });
+          } catch {
+            // unreadable right now; skip
+          }
+        }
+      } finally {
+        isCheckingDiskRef.current = false;
+        if (recheckDiskQueuedRef.current) {
+          recheckDiskQueuedRef.current = false;
+          void checkFilesOnDisk();
+        }
+      }
+    },
+    [enqueueDiskPrompt, recordDiskSnapshot]
+  );
+
+  const reloadTabFromDisk = useCallback(
+    async (tab: EditorTab) => {
+      if (!tab.filePath) return;
+      try {
+        const loaded = await window.myNotepad.readFile(tab.filePath);
+        if (tab.dirty) {
+          enqueueDiskPrompt({
+            kind: 'manual-confirm',
+            tabId: tab.id,
+            diskLoaded: loaded
+          });
+          return;
+        }
+        applyReloadedFileToTab(tab.id, loaded);
+        setDiskPromptQueue((prev) => prev.filter((p) => p.tabId !== tab.id));
+      } catch {
+        enqueueDiskPrompt({ kind: 'missing', tabId: tab.id });
+      }
+    },
+    [applyReloadedFileToTab, enqueueDiskPrompt]
+  );
 
   // Initial load: restore session + open any files passed via CLI / right-click
   useEffect(() => {
@@ -481,6 +740,46 @@ export const App: React.FC = () => {
         nextActiveId = fresh.id;
       }
 
+      const fileTabs = restoredTabs.filter((t) => Boolean(t.filePath));
+      if (fileTabs.length > 0) {
+        try {
+          const stats = await window.myNotepad.statFiles(
+            fileTabs.map((t) => t.filePath!)
+          );
+          const statByPath = new Map(
+            stats.map((s) => [
+              IS_WINDOWS ? s.filePath.toLowerCase() : s.filePath,
+              s
+            ])
+          );
+          for (const t of fileTabs) {
+            if (!t.filePath) continue;
+            const st = statByPath.get(
+              IS_WINDOWS ? t.filePath.toLowerCase() : t.filePath
+            );
+            if (!t.dirty && st?.exists) {
+              recordDiskSnapshot(t.id, {
+                filePath: t.filePath,
+                content: t.content,
+                eol: t.eol,
+                mtimeMs: st.mtimeMs,
+                size: st.size
+              });
+            } else if (t.dirty && st?.exists) {
+              try {
+                const diskFile = await window.myNotepad.readFile(t.filePath);
+                recordDiskSnapshot(t.id, diskFile);
+              } catch {
+                // ignore unreadable baseline
+              }
+            }
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+      if (cancelled) return;
+
       setTabs(restoredTabs);
       setActiveTabId(nextActiveId || restoredTabs[0].id);
       setSessionLoaded(true);
@@ -497,7 +796,79 @@ export const App: React.FC = () => {
       cancelled = true;
       unsub();
     };
-  }, [openLoadedFiles]);
+  }, [openLoadedFiles, recordDiskSnapshot]);
+
+  const watchedPathsKey = useMemo(() => {
+    const paths = Array.from(
+      new Set(tabs.map((t) => t.filePath).filter((p): p is string => Boolean(p)))
+    ).sort();
+    return JSON.stringify(paths);
+  }, [tabs]);
+
+  useEffect(() => {
+    if (!sessionLoaded) return;
+    const paths = JSON.parse(watchedPathsKey) as string[];
+    void window.myNotepad.setWatchedPaths(paths);
+  }, [watchedPathsKey, sessionLoaded]);
+
+  useEffect(() => {
+    if (!sessionLoaded) return;
+    const unsubWatch = window.myNotepad.onDiskFilesChanged((changedPaths) => {
+      void checkFilesOnDisk(changedPaths);
+    });
+    const unsubWinFocus = window.myNotepad.onWindowFocused(() => {
+      void checkFilesOnDisk();
+    });
+    const onFocus = () => {
+      void checkFilesOnDisk();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      unsubWatch();
+      unsubWinFocus();
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [sessionLoaded, checkFilesOnDisk]);
+
+  const activeDiskPrompt = diskPromptQueue[0] ?? null;
+
+  const dismissActiveDiskPrompt = useCallback(() => {
+    const prompt = diskPromptQueue[0];
+    if (!prompt) return;
+    if (prompt.kind === 'modified') {
+      const existingSnap = diskSnapshotRef.current.get(prompt.tabId);
+      diskSnapshotRef.current.set(prompt.tabId, {
+        filePath: existingSnap?.filePath ?? prompt.diskLoaded.filePath,
+        mtimeMs: existingSnap?.mtimeMs ?? prompt.diskLoaded.mtimeMs ?? 0,
+        size: existingSnap?.size ?? prompt.diskLoaded.size ?? 0,
+        diskContent: existingSnap?.diskContent ?? prompt.diskLoaded.content,
+        eol: existingSnap?.eol ?? prompt.diskLoaded.eol,
+        dismissedSignature: prompt.signature
+      });
+      setTabs((prev) =>
+        prev.map((t) => (t.id === prompt.tabId ? { ...t, dirty: true } : t))
+      );
+    } else if (prompt.kind === 'missing') {
+      const existingSnap = diskSnapshotRef.current.get(prompt.tabId);
+      if (existingSnap) {
+        existingSnap.dismissedSignature = 'missing';
+      }
+      setTabs((prev) =>
+        prev.map((t) => (t.id === prompt.tabId ? { ...t, dirty: true } : t))
+      );
+    }
+    setDiskPromptQueue((prev) => prev.slice(1));
+  }, [diskPromptQueue]);
+
+  useEffect(() => {
+    if (!activeDiskPrompt) return;
+    const exists = tabsRef.current.some((t) => t.id === activeDiskPrompt.tabId);
+    if (!exists) {
+      setDiskPromptQueue((prev) => prev.slice(1));
+      return;
+    }
+    setActiveTabId(activeDiskPrompt.tabId);
+  }, [activeDiskPrompt?.tabId, activeDiskPrompt?.kind, tabs.length]);
 
   // Persist session + drafts on changes (debounced)
   useEffect(() => {
@@ -513,13 +884,14 @@ export const App: React.FC = () => {
 
   // Close context menus / dialogs on outside click / Esc
   useEffect(() => {
-    if (!tabMenu && !closePromptTab && !showSettings) return;
+    if (!tabMenu && !closePromptTab && !showSettings && !activeDiskPrompt) return;
     const onClick = () => setTabMenu(null);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setTabMenu(null);
         setClosePromptTab(null);
         setShowSettings(false);
+        if (activeDiskPrompt) dismissActiveDiskPrompt();
       }
     };
     window.addEventListener('click', onClick);
@@ -528,7 +900,7 @@ export const App: React.FC = () => {
       window.removeEventListener('click', onClick);
       window.removeEventListener('keydown', onKey);
     };
-  }, [tabMenu, closePromptTab, showSettings]);
+  }, [tabMenu, closePromptTab, showSettings, activeDiskPrompt, dismissActiveDiskPrompt]);
 
   const handleNewTab = useCallback(() => {
     setTabs((prev) => {
@@ -559,6 +931,14 @@ export const App: React.FC = () => {
           tab.content,
           tab.eol
         );
+        recordDiskSnapshot(tab.id, {
+          filePath: res.filePath,
+          content: tab.content,
+          eol: tab.eol,
+          mtimeMs: res.mtimeMs,
+          size: res.size
+        });
+        setDiskPromptQueue((prev) => prev.filter((p) => p.tabId !== tab.id));
         setTabs((prev) =>
           prev.map((t) =>
             t.id === tab.id
@@ -576,6 +956,14 @@ export const App: React.FC = () => {
       );
       if (!saved) return false;
 
+      recordDiskSnapshot(tab.id, {
+        filePath: saved.filePath,
+        content: tab.content,
+        eol: tab.eol,
+        mtimeMs: saved.mtimeMs,
+        size: saved.size
+      });
+      setDiskPromptQueue((prev) => prev.filter((p) => p.tabId !== tab.id));
       setTabs((prev) =>
         prev.map((t) =>
           t.id === tab.id
@@ -591,11 +979,13 @@ export const App: React.FC = () => {
       );
       return true;
     },
-    []
+    [recordDiskSnapshot]
   );
 
   const forceCloseTab = useCallback((tabId: string) => {
     disposeMonacoModel(tabId);
+    diskSnapshotRef.current.delete(tabId);
+    setDiskPromptQueue((prev) => prev.filter((p) => p.tabId !== tabId));
     setTabs((prev) => {
       const idx = prev.findIndex((t) => t.id === tabId);
       const remaining = prev.filter((t) => t.id !== tabId);
@@ -679,6 +1069,10 @@ export const App: React.FC = () => {
         const dir = e.shiftKey ? -1 : 1;
         const next = list[(idx + dir + list.length) % list.length];
         setActiveTabId(next.id);
+      } else if (e.key === 'F5' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        if (cur?.filePath) void reloadTabFromDisk(cur);
       } else if (e.altKey && !e.metaKey && !e.ctrlKey && key === 'z') {
         e.preventDefault();
         setWordWrap((v) => !v);
@@ -686,7 +1080,14 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleNewTab, handleOpenFiles, saveTab, requestCloseTab, findOpen]);
+  }, [
+    handleNewTab,
+    handleOpenFiles,
+    saveTab,
+    requestCloseTab,
+    reloadTabFromDisk,
+    findOpen
+  ]);
 
   // Update cursor/selection stats whenever switching active tab
   useEffect(() => {
@@ -1038,6 +1439,18 @@ export const App: React.FC = () => {
             title={`Save As... (${SHIFT_MOD_LABEL}S)`}
           >
             <SaveAll size={14} /> Save As
+          </button>
+          <button
+            className="tool-btn"
+            disabled={!activeTab?.filePath}
+            onClick={() => activeTab && void reloadTabFromDisk(activeTab)}
+            title={
+              activeTab?.filePath
+                ? 'Reload from Disk (F5)'
+                : 'Save file to disk before reloading'
+            }
+          >
+            <RefreshCw size={14} /> Reload
           </button>
 
           <div className="toolbar-divider" />
@@ -1502,6 +1915,7 @@ export const App: React.FC = () => {
               editor.focus();
             }}
             onChange={(value) => {
+              if (suppressModelChangeRef.current) return;
               const nextVal = value ?? '';
               setTabs((prev) =>
                 prev.map((t) =>
@@ -1619,6 +2033,17 @@ export const App: React.FC = () => {
           </button>
           <button
             className="context-menu-item"
+            disabled={!tabMenu.tab.filePath}
+            onClick={() => {
+              const t = tabMenu.tab;
+              setTabMenu(null);
+              void reloadTabFromDisk(t);
+            }}
+          >
+            <RefreshCw size={13} /> Reload from Disk
+          </button>
+          <button
+            className="context-menu-item"
             onClick={() => {
               const t = tabMenu.tab;
               setTabMenu(null);
@@ -1636,6 +2061,7 @@ export const App: React.FC = () => {
               for (const t of tabs) {
                 if (t.id !== keep.id && !t.dirty) {
                   disposeMonacoModel(t.id);
+                  diskSnapshotRef.current.delete(t.id);
                 }
               }
               setTabs((prev) =>
@@ -1673,6 +2099,103 @@ export const App: React.FC = () => {
           </button>
         </div>
       )}
+
+      {/* External Disk Change / Manual Reload Prompt */}
+      {activeDiskPrompt && (() => {
+        const promptTab = tabs.find((t) => t.id === activeDiskPrompt.tabId);
+        if (!promptTab) return null;
+
+        const confirmReload = async () => {
+          const fallback =
+            activeDiskPrompt.kind === 'missing'
+              ? null
+              : activeDiskPrompt.diskLoaded;
+          setDiskPromptQueue((prev) => prev.slice(1));
+          if (!promptTab.filePath) return;
+          try {
+            const latest = await window.myNotepad.readFile(promptTab.filePath);
+            applyReloadedFileToTab(promptTab.id, latest);
+          } catch {
+            if (fallback) {
+              applyReloadedFileToTab(promptTab.id, fallback);
+            }
+          }
+        };
+
+        return (
+          <div className="modal-backdrop" onClick={dismissActiveDiskPrompt}>
+            <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-title">
+                {activeDiskPrompt.kind === 'missing'
+                  ? `File missing: "${promptTab.title}"`
+                  : activeDiskPrompt.kind === 'manual-confirm'
+                    ? `Reload "${promptTab.title}" from disk?`
+                    : `Reload "${promptTab.title}"?`}
+              </div>
+              <div className="modal-body">
+                {activeDiskPrompt.kind === 'missing' ? (
+                  <>
+                    <strong>{promptTab.filePath}</strong> was moved or deleted
+                    outside MyNotepad. Do you want to keep it open in the
+                    editor?
+                  </>
+                ) : activeDiskPrompt.kind === 'manual-confirm' ? (
+                  <>
+                    You have unsaved changes in{' '}
+                    <strong>{promptTab.title}</strong>. Reloading from disk will
+                    discard your edits.
+                  </>
+                ) : (
+                  <>
+                    <strong>{promptTab.filePath}</strong> has been modified by
+                    another program.
+                    {promptTab.dirty
+                      ? ' You also have unsaved changes in the editor that will be lost if you reload.'
+                      : ' Do you want to reload it from disk?'}
+                  </>
+                )}
+              </div>
+              <div className="modal-actions">
+                {activeDiskPrompt.kind === 'missing' ? (
+                  <>
+                    <button
+                      className="btn btn-danger"
+                      onClick={() => {
+                        setDiskPromptQueue((prev) => prev.slice(1));
+                        forceCloseTab(promptTab.id);
+                      }}
+                    >
+                      Close Tab
+                    </button>
+                    <button
+                      className="btn btn-primary"
+                      onClick={dismissActiveDiskPrompt}
+                    >
+                      Keep in Editor
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button className="btn" onClick={dismissActiveDiskPrompt}>
+                      {activeDiskPrompt.kind === 'manual-confirm'
+                        ? 'Cancel'
+                        : 'Keep Editor Version'}
+                    </button>
+                    <button
+                      className={`btn ${promptTab.dirty ? 'btn-danger' : 'btn-primary'}`}
+                      onClick={() => void confirmReload()}
+                    >
+                      {activeDiskPrompt.kind === 'manual-confirm'
+                        ? 'Reload & Discard Changes'
+                        : 'Reload from Disk'}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Confirm Close Dirty Tab */}
       {closePromptTab && (

@@ -19,6 +19,15 @@ export interface LoadedFilePayload {
   content: string;
   language: string;
   eol: LineEnding;
+  mtimeMs?: number;
+  size?: number;
+}
+
+export interface FileStatInfo {
+  filePath: string;
+  exists: boolean;
+  mtimeMs: number;
+  size: number;
 }
 
 export interface SessionStatePayload {
