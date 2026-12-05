@@ -6,6 +6,7 @@ import {
   Menu,
   MenuItemConstructorOptions,
   nativeTheme,
+  screen,
   shell
 } from 'electron';
 import { execFile } from 'child_process';
@@ -184,7 +185,22 @@ function loadWindowState(): WindowState {
         : defaults.height;
     const isMaximized = Boolean(parsed.isMaximized);
     if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
-      return { width, height, x: parsed.x, y: parsed.y, isMaximized };
+      // Only restore the position if it is still on a connected display
+      // (e.g. not after undocking a laptop from an external monitor).
+      const x = parsed.x;
+      const y = parsed.y;
+      const visible = screen.getAllDisplays().some((d) => {
+        const wa = d.workArea;
+        return (
+          x < wa.x + wa.width - 80 &&
+          x + width > wa.x + 80 &&
+          y < wa.y + wa.height - 60 &&
+          y + height > wa.y + 40
+        );
+      });
+      if (visible) {
+        return { width, height, x: Math.round(x), y: Math.round(y), isMaximized };
+      }
     }
     return { width, height, isMaximized };
   } catch {
@@ -199,6 +215,91 @@ function saveWindowState(state: WindowState): void {
     fs.writeFileSync(windowStatePath, JSON.stringify(state), 'utf8');
   } catch {
     // non-fatal
+  }
+}
+
+/**
+ * On-disk text encodings we round-trip. Files are re-saved in the encoding
+ * they were read with, so a UTF-8 BOM or UTF-16 file (common on Windows,
+ * e.g. regedit exports) is not silently converted or corrupted on save.
+ */
+type FileEncoding = 'utf8' | 'utf8bom' | 'utf16le' | 'utf16be';
+
+function detectEncoding(buf: Buffer): FileEncoding {
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return 'utf8bom';
+  }
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return 'utf16le';
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) return 'utf16be';
+  return 'utf8';
+}
+
+function decodeText(buf: Buffer, encoding: FileEncoding): string {
+  switch (encoding) {
+    case 'utf8bom':
+      return buf.subarray(3).toString('utf8');
+    case 'utf16le':
+      return buf.subarray(2).toString('utf16le');
+    case 'utf16be': {
+      const body = Buffer.from(buf.subarray(2, 2 + ((buf.length - 2) & ~1)));
+      return body.swap16().toString('utf16le');
+    }
+    default:
+      return buf.toString('utf8');
+  }
+}
+
+function encodeText(text: string, encoding: FileEncoding): Buffer {
+  switch (encoding) {
+    case 'utf8bom':
+      return Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(text, 'utf8')]);
+    case 'utf16le':
+      return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]);
+    case 'utf16be':
+      return Buffer.concat([
+        Buffer.from([0xfe, 0xff]),
+        Buffer.from(text, 'utf16le').swap16()
+      ]);
+    default:
+      return Buffer.from(text, 'utf8');
+  }
+}
+
+/** Encoding of a file already on disk (by its BOM), or UTF-8 for a new file. */
+function existingFileEncoding(filePath: string): FileEncoding {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const head = Buffer.alloc(3);
+    const read = fs.readSync(fd, head, 0, 3, 0);
+    return detectEncoding(head.subarray(0, read));
+  } catch {
+    return 'utf8';
+  } finally {
+    if (fd !== null) fs.closeSync(fd);
+  }
+}
+
+function writeTextFile(filePath: string, text: string): void {
+  // Written in place (not temp+rename) so file permissions, ownership and
+  // hard links of the user's file are preserved.
+  fs.writeFileSync(filePath, encodeText(text, existingFileEncoding(filePath)));
+}
+
+/** Write app-owned state via temp file + rename so a crash cannot truncate it. */
+function writeFileAtomic(filePath: string, content: string): void {
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, content, 'utf8');
+  try {
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    // Windows can refuse the rename while the target is briefly locked.
+    fs.writeFileSync(filePath, content, 'utf8');
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -404,8 +505,8 @@ function applyEol(text: string, eol: LineEnding): string {
 
 function readLoadedFile(targetPath: string): LoadedFilePayload {
   const stat = fs.statSync(targetPath);
-  const raw = fs.readFileSync(targetPath, 'utf8');
-  const content = raw.startsWith('\uFEFF') ? raw.slice(1) : raw;
+  const buf = fs.readFileSync(targetPath);
+  const content = decodeText(buf, detectEncoding(buf));
   return {
     filePath: targetPath,
     title: path.basename(targetPath),
@@ -417,13 +518,18 @@ function readLoadedFile(targetPath: string): LoadedFilePayload {
   };
 }
 
-function extractFilePathsFromArgv(argv: string[]): string[] {
+function extractFilePathsFromArgv(
+  argv: string[],
+  workingDirectory: string = process.cwd()
+): string[] {
   const results: string[] = [];
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg || arg.startsWith('-') || arg === '.') continue;
     try {
-      const resolved = path.resolve(arg);
+      // Relative paths are relative to the folder the launch happened in,
+      // which for a second instance is not this process's cwd.
+      const resolved = path.resolve(workingDirectory, arg);
       if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
         results.push(resolved);
       }
@@ -598,7 +704,7 @@ function saveSession(payload: SessionStatePayload): void {
       activeTabId: payload.activeTabId,
       tabs: persistedTabs
     };
-    fs.writeFileSync(sessionPath, JSON.stringify(record, null, 2), 'utf8');
+    writeFileAtomic(sessionPath, JSON.stringify(record, null, 2));
   } catch {
     // non-fatal
   }
@@ -709,7 +815,8 @@ function createWindow(): void {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      sandbox: true
     }
   });
 
@@ -780,11 +887,11 @@ const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
-  app.on('second-instance', (_event, argv) => {
+  app.on('second-instance', (_event, argv, workingDirectory) => {
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
-      for (const filePath of extractFilePathsFromArgv(argv)) {
+      for (const filePath of extractFilePathsFromArgv(argv, workingDirectory)) {
         openFilePathInApp(filePath);
       }
     }
@@ -803,6 +910,24 @@ app.on('open-file', (event, filePath) => {
 if (process.platform === 'win32') {
   app.setAppUserModelId('com.venkat.mynotepad');
 }
+
+// Keep the window on the app's own page: links open in the system browser and
+// a file dropped outside the drop zone can never replace the editor.
+app.on('web-contents-created', (_event, contents) => {
+  const openExternally = (url: string) => {
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
+  };
+  contents.setWindowOpenHandler(({ url }) => {
+    openExternally(url);
+    return { action: 'deny' };
+  });
+  contents.on('will-navigate', (event, url) => {
+    if (url === contents.getURL()) return;
+    event.preventDefault();
+    openExternally(url);
+  });
+  contents.on('will-attach-webview', (event) => event.preventDefault());
+});
 
 app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
@@ -876,7 +1001,7 @@ app.whenReady().then(() => {
     'file:write',
     (_e, filePath: string, content: string, eol: LineEnding) => {
       markSelfWrite(filePath);
-      fs.writeFileSync(filePath, applyEol(content, eol), 'utf8');
+      writeTextFile(filePath, applyEol(content, eol));
       const stat = fs.statSync(filePath);
       return {
         filePath,
@@ -904,7 +1029,7 @@ app.whenReady().then(() => {
           });
       if (res.canceled || !res.filePath) return null;
       markSelfWrite(res.filePath);
-      fs.writeFileSync(res.filePath, applyEol(content, eol), 'utf8');
+      writeTextFile(res.filePath, applyEol(content, eol));
       const stat = fs.statSync(res.filePath);
       return {
         filePath: res.filePath,

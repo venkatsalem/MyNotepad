@@ -14,10 +14,11 @@ A minimalist, Notepad++-inspired multi-tab text and code editor built with **Ele
   - Supports **Match Case** (`Aa`), **Whole Word** (`ab`), **Regex** (`.*`), live match counts, overview ruler highlights, and undo-friendly **Replace** / **Replace All**.
 - **Themes, Look & Feel, and Fonts**
   - Click the top-right gear icon to switch **Theme** (**System**, **Light**, **Dark**), **Look & Feel** (**Modern** slim UI vs **Classic (Thick)** Notepad++-style beveled controls and wide scrollbars), and **Editor Font**.
-  - Ships with bundled `JetBrains Mono` (`@fontsource/jetbrains-mono`) plus system presets (`Consolas`, `Cascadia Mono`, `Courier New`, `Lucida Console`), and automatically shows supported **Google Fonts** installed on your Windows machine.
+  - Ships with bundled `JetBrains Mono` (`@fontsource/jetbrains-mono`) plus system presets (`Consolas`, `Cascadia Mono`, `Courier New`, `Lucida Console`), and automatically shows supported **Google Fonts** installed on your machine (Windows, macOS or Linux).
 - **Persistence & Windows Integration**
   - Automatically restores open files, unsaved drafts, tab order, window bounds, and preferences across launches (with first-run migration from legacy `%LOCALAPPDATA%\mynotepad\session.txt` drafts if present).
   - Single-instance lock opens files from Explorer directly as new tabs in the running window.
+  - Files are saved back in the encoding they were opened with: UTF-8, UTF-8 with BOM, or UTF-16 (LE/BE), so Windows files such as regedit exports are never converted or corrupted.
 
 ## Keyboard Shortcuts
 
@@ -59,6 +60,8 @@ npm run package
 ```
 
 Packages for your current OS and CPU architecture into `release/` (e.g. `release/MyNotepad-win32-x64/MyNotepad.exe` on Windows or `release/MyNotepad-darwin-arm64/MyNotepad.app` on Apple Silicon macOS). You can also run `npm run package:mac` or `npm run package:win`.
+
+On macOS, build on a Mac. The app icon (`app.icns`) is generated from `app.png` automatically. The app is unsigned by default, so the first launch needs right-click → **Open**; to sign and notarize, set `MACOS_SIGN_IDENTITY` (and `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` for notarization) before packaging.
 
 ### Create Desktop & Start Menu Shortcuts (Windows)
 

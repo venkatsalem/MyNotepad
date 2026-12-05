@@ -8,7 +8,7 @@ const rootDir = path.resolve(__dirname, '..');
 const exePath = path.join(
   rootDir,
   'release',
-  'MyNotepad-win32-x64',
+  `MyNotepad-win32-${process.arch}`,
   'MyNotepad.exe'
 );
 const workingDir = path.dirname(exePath);
@@ -21,16 +21,29 @@ const createDesktop = !startMenuOnly || desktopOnly;
 const createStartMenu = !desktopOnly || startMenuOnly;
 
 if (process.platform !== 'win32') {
-  console.error('Shortcuts are currently supported on Windows only.');
+  console.error(
+    'Shortcuts are created on Windows only. On macOS, drag ' +
+      'release/MyNotepad-darwin-<arch>/MyNotepad.app into /Applications.'
+  );
   process.exit(1);
 }
 
 if (forceBuild || !fs.existsSync(exePath)) {
   console.log('Packaging MyNotepad.exe...');
-  execFileSync('npm.cmd', ['run', 'package'], {
-    cwd: rootDir,
-    stdio: 'inherit'
-  });
+  // Spawning npm.cmd directly fails with EINVAL on current Node versions, so
+  // run npm's JS entry point through node when npm provides it.
+  if (process.env.npm_execpath) {
+    execFileSync(process.execPath, [process.env.npm_execpath, 'run', 'package'], {
+      cwd: rootDir,
+      stdio: 'inherit'
+    });
+  } else {
+    execFileSync('npm.cmd', ['run', 'package'], {
+      cwd: rootDir,
+      stdio: 'inherit',
+      shell: true
+    });
+  }
 }
 
 if (!fs.existsSync(exePath)) {
