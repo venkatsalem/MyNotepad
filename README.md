@@ -18,7 +18,7 @@ A minimalist, Notepad++-inspired multi-tab text and code editor built with **Ele
 - **Persistence & Windows Integration**
   - Automatically restores open files, unsaved drafts, tab order, window bounds, and preferences across launches (with first-run migration from legacy `%LOCALAPPDATA%\mynotepad\session.txt` drafts if present).
   - Single-instance lock opens files from Explorer directly as new tabs in the running window.
-  - Files are saved back in the encoding they were opened with: UTF-8, UTF-8 with BOM, or UTF-16 (LE/BE), so Windows files such as regedit exports are never converted or corrupted.
+  - Files are saved back in the encoding they were opened with: UTF-8, UTF-8 with BOM, UTF-16 (LE/BE), or Windows-1252 (legacy ANSI), so Windows files such as regedit exports are never converted or corrupted. An ANSI file is saved as UTF-8 only if you type characters ANSI cannot hold. Binary files are refused instead of being opened as garbled text.
 
 ## Keyboard Shortcuts
 

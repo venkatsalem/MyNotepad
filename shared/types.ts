@@ -2,6 +2,8 @@ export type ThemePreference = 'system' | 'light' | 'dark';
 export type UiStyle = 'modern' | 'classic';
 export type TabAlignment = 'left' | 'center' | 'right';
 export type LineEnding = 'CRLF' | 'LF';
+/** On-disk text encoding; files are saved back in the encoding they were read in. */
+export type FileEncoding = 'utf8' | 'utf8bom' | 'utf16le' | 'utf16be' | 'windows1252';
 
 export interface EditorTab {
   id: string;
@@ -10,6 +12,8 @@ export interface EditorTab {
   content: string;
   language: string;
   eol: LineEnding;
+  /** Absent for new tabs and sessions saved by older versions: UTF-8. */
+  encoding?: FileEncoding;
   dirty: boolean;
 }
 
@@ -19,6 +23,7 @@ export interface LoadedFilePayload {
   content: string;
   language: string;
   eol: LineEnding;
+  encoding: FileEncoding;
   mtimeMs?: number;
   size?: number;
 }

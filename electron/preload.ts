@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import {
+  FileEncoding,
   FileStatInfo,
   LineEnding,
   LoadedFilePayload,
@@ -10,6 +11,7 @@ export interface SaveFileResult {
   filePath: string;
   title: string;
   language: string;
+  encoding: FileEncoding;
   mtimeMs?: number;
   size?: number;
 }
@@ -25,15 +27,19 @@ export interface MyNotepadApi {
   writeFile: (
     filePath: string,
     content: string,
-    eol: LineEnding
+    eol: LineEnding,
+    encoding?: FileEncoding
   ) => Promise<SaveFileResult>;
   saveFileDialog: (
     defaultName: string,
     content: string,
-    eol: LineEnding
+    eol: LineEnding,
+    encoding?: FileEncoding
   ) => Promise<SaveFileResult | null>;
   loadSession: () => Promise<SessionStatePayload>;
   saveSession: (payload: SessionStatePayload) => Promise<void>;
+  /** Blocking save for beforeunload, when an async save would not finish. */
+  saveSessionSync: (payload: SessionStatePayload) => void;
   revealInExplorer: (targetPath: string) => Promise<void>;
   setThemeSource: (source: 'system' | 'light' | 'dark') => Promise<void>;
   setTitle: (title: string) => Promise<void>;
@@ -55,12 +61,15 @@ const api: MyNotepadApi = {
   readFile: (filePath) => ipcRenderer.invoke('file:read', filePath),
   statFiles: (filePaths) => ipcRenderer.invoke('file:statMany', filePaths),
   setWatchedPaths: (filePaths) => ipcRenderer.invoke('watch:setPaths', filePaths),
-  writeFile: (filePath, content, eol) =>
-    ipcRenderer.invoke('file:write', filePath, content, eol),
-  saveFileDialog: (defaultName, content, eol) =>
-    ipcRenderer.invoke('dialog:saveFile', defaultName, content, eol),
+  writeFile: (filePath, content, eol, encoding) =>
+    ipcRenderer.invoke('file:write', filePath, content, eol, encoding),
+  saveFileDialog: (defaultName, content, eol, encoding) =>
+    ipcRenderer.invoke('dialog:saveFile', defaultName, content, eol, encoding),
   loadSession: () => ipcRenderer.invoke('session:load'),
   saveSession: (payload) => ipcRenderer.invoke('session:save', payload),
+  saveSessionSync: (payload) => {
+    ipcRenderer.sendSync('session:saveSync', payload);
+  },
   revealInExplorer: (targetPath) =>
     ipcRenderer.invoke('shell:revealInExplorer', targetPath),
   setThemeSource: (source) => ipcRenderer.invoke('theme:setSource', source),

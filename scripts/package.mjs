@@ -7,14 +7,17 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 
 /**
- * Builds app.icns from app.png if it is missing. An .icns file may embed PNG
+ * Builds app.icns from app.png if it is missing or older than app.png. An .icns file may embed PNG
  * data directly; the entry type depends on the image size.
  */
 function ensureIcns() {
   const icnsPath = path.join(rootDir, 'app.icns');
-  if (fs.existsSync(icnsPath)) return icnsPath;
   const pngPath = path.join(rootDir, 'app.png');
-  if (!fs.existsSync(pngPath)) return null;
+  if (!fs.existsSync(pngPath)) return fs.existsSync(icnsPath) ? icnsPath : null;
+  // Regenerate when app.png has changed since the .icns was built.
+  if (fs.existsSync(icnsPath) && fs.statSync(icnsPath).mtimeMs >= fs.statSync(pngPath).mtimeMs) {
+    return icnsPath;
+  }
   const png = fs.readFileSync(pngPath);
   const width = png.readUInt32BE(16);
   const types = { 16: 'icp4', 32: 'icp5', 64: 'icp6', 128: 'ic07', 256: 'ic08', 512: 'ic09', 1024: 'ic10' };

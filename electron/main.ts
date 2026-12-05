@@ -19,6 +19,7 @@ import { promisify } from 'util';
 const execFileAsync = promisify(execFile);
 import {
   EditorTab,
+  FileEncoding,
   FileStatInfo,
   LineEnding,
   LoadedFilePayload,
@@ -28,6 +29,12 @@ import { detectLanguage } from './language';
 
 let mainWindow: BrowserWindow | null = null;
 const pendingInitialFiles: LoadedFilePayload[] = [];
+/**
+ * True once the renderer has restored its session and asked for queued files
+ * (notepad:getInitialFiles). Until then files are queued: sent earlier, they
+ * would be lost or overwritten by the session restore.
+ */
+let rendererReady = false;
 
 const IS_WIN = process.platform === 'win32';
 const normalizeWatchPath = (p: string): string => {
@@ -220,48 +227,127 @@ function saveWindowState(state: WindowState): void {
 
 /**
  * On-disk text encodings we round-trip. Files are re-saved in the encoding
- * they were read with, so a UTF-8 BOM or UTF-16 file (common on Windows,
- * e.g. regedit exports) is not silently converted or corrupted on save.
+ * they were read with, so a UTF-8 BOM, UTF-16 or legacy ANSI (Windows-1252)
+ * file is not silently converted or corrupted on save.
  */
-type FileEncoding = 'utf8' | 'utf8bom' | 'utf16le' | 'utf16be';
-
-function detectEncoding(buf: Buffer): FileEncoding {
+function detectBom(buf: Buffer): FileEncoding | null {
   if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
     return 'utf8bom';
   }
   if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return 'utf16le';
   if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) return 'utf16be';
-  return 'utf8';
+  return null;
 }
 
-function decodeText(buf: Buffer, encoding: FileEncoding): string {
-  switch (encoding) {
-    case 'utf8bom':
-      return buf.subarray(3).toString('utf8');
-    case 'utf16le':
-      return buf.subarray(2).toString('utf16le');
-    case 'utf16be': {
-      const body = Buffer.from(buf.subarray(2, 2 + ((buf.length - 2) & ~1)));
-      return body.swap16().toString('utf16le');
+class UnsupportedFileError extends Error {}
+
+const BINARY_SNIFF_BYTES = 8192;
+const utf8Strict = new TextDecoder('utf-8', { fatal: true });
+
+/**
+ * Windows-1252 bytes 0x80-0x9F (the rest equal their Latin-1 code point).
+ * Spelled out because Node's TextDecoder('windows-1252') decodes this range
+ * as Latin-1 control characters, which would turn "€" into U+0080.
+ * Unassigned bytes (0x81, 0x8D, 0x8F, 0x90, 0x9D) map to the same code
+ * point, as in the WHATWG encoding standard, so they round-trip.
+ */
+const CP1252_HIGH = [
+  0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021,
+  0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
+  0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+  0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178
+];
+
+function decodeCp1252(bytes: Uint8Array): string {
+  const parts: string[] = [];
+  const CHUNK = 8192;
+  for (let start = 0; start < bytes.length; start += CHUNK) {
+    const end = Math.min(start + CHUNK, bytes.length);
+    const codes = new Array<number>(end - start);
+    for (let i = start; i < end; i++) {
+      const b = bytes[i];
+      codes[i - start] = b >= 0x80 && b <= 0x9f ? CP1252_HIGH[b - 0x80] : b;
     }
-    default:
-      return buf.toString('utf8');
+    parts.push(String.fromCharCode(...codes));
+  }
+  return parts.join('');
+}
+
+/** Unicode code point -> Windows-1252 byte. */
+let cp1252Encoder: Map<number, number> | null = null;
+function getCp1252Encoder(): Map<number, number> {
+  if (!cp1252Encoder) {
+    cp1252Encoder = new Map();
+    for (let b = 0; b < 256; b++) {
+      cp1252Encoder.set(b >= 0x80 && b <= 0x9f ? CP1252_HIGH[b - 0x80] : b, b);
+    }
+  }
+  return cp1252Encoder;
+}
+
+/** Decodes a file's bytes; throws UnsupportedFileError for binary content. */
+function decodeFile(buf: Buffer): { content: string; encoding: FileEncoding } {
+  const bom = detectBom(buf);
+  if (bom === 'utf16le' || bom === 'utf16be') {
+    if ((buf.length - 2) % 2 !== 0) {
+      throw new UnsupportedFileError('This looks like a binary file, not text.');
+    }
+    const body = Buffer.from(buf.subarray(2));
+    if (bom === 'utf16be') body.swap16();
+    return { content: body.toString('utf16le'), encoding: bom };
+  }
+  const body = bom === 'utf8bom' ? buf.subarray(3) : buf;
+  if (body.subarray(0, BINARY_SNIFF_BYTES).includes(0)) {
+    throw new UnsupportedFileError('This looks like a binary file, not text.');
+  }
+  try {
+    return { content: utf8Strict.decode(body), encoding: bom ?? 'utf8' };
+  } catch {
+    // Not valid UTF-8: most likely a legacy ANSI file. Decoding it as UTF-8
+    // would replace every accented character with U+FFFD and saving would
+    // then destroy them for good.
+    return { content: decodeCp1252(body), encoding: 'windows1252' };
   }
 }
 
-function encodeText(text: string, encoding: FileEncoding): Buffer {
+/**
+ * Encodes text for disk. Returns the encoding actually used: text that
+ * Windows-1252 cannot represent (e.g. an emoji typed into an ANSI file) is
+ * saved as UTF-8 rather than losing characters.
+ */
+function encodeText(
+  text: string,
+  encoding: FileEncoding
+): { data: Buffer; encoding: FileEncoding } {
   switch (encoding) {
     case 'utf8bom':
-      return Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(text, 'utf8')]);
+      return {
+        data: Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(text, 'utf8')]),
+        encoding
+      };
     case 'utf16le':
-      return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]);
+      return {
+        data: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]),
+        encoding
+      };
     case 'utf16be':
-      return Buffer.concat([
-        Buffer.from([0xfe, 0xff]),
-        Buffer.from(text, 'utf16le').swap16()
-      ]);
+      return {
+        data: Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(text, 'utf16le').swap16()]),
+        encoding
+      };
+    case 'windows1252': {
+      const map = getCp1252Encoder();
+      const out = Buffer.alloc(text.length);
+      let i = 0;
+      for (const ch of text) {
+        const b = map.get(ch.codePointAt(0)!);
+        if (b === undefined) return { data: Buffer.from(text, 'utf8'), encoding: 'utf8' };
+        out[i++] = b;
+      }
+      return { data: out.subarray(0, i), encoding };
+    }
     default:
-      return Buffer.from(text, 'utf8');
+      return { data: Buffer.from(text, 'utf8'), encoding: 'utf8' };
   }
 }
 
@@ -272,7 +358,7 @@ function existingFileEncoding(filePath: string): FileEncoding {
     fd = fs.openSync(filePath, 'r');
     const head = Buffer.alloc(3);
     const read = fs.readSync(fd, head, 0, 3, 0);
-    return detectEncoding(head.subarray(0, read));
+    return detectBom(head.subarray(0, read)) ?? 'utf8';
   } catch {
     return 'utf8';
   } finally {
@@ -280,21 +366,63 @@ function existingFileEncoding(filePath: string): FileEncoding {
   }
 }
 
-function writeTextFile(filePath: string, text: string): void {
-  // Written in place (not temp+rename) so file permissions, ownership and
-  // hard links of the user's file are preserved.
-  fs.writeFileSync(filePath, encodeText(text, existingFileEncoding(filePath)));
+function writeAllAndSync(fd: number, data: Buffer): void {
+  let offset = 0;
+  while (offset < data.length) {
+    offset += fs.writeSync(fd, data, offset, data.length - offset, offset);
+  }
+  fs.ftruncateSync(fd, data.length);
+  fs.fsyncSync(fd);
 }
 
-/** Write app-owned state via temp file + rename so a crash cannot truncate it. */
+function writeTextFile(
+  filePath: string,
+  text: string,
+  encoding: FileEncoding | undefined
+): FileEncoding {
+  const encoded = encodeText(text, encoding ?? existingFileEncoding(filePath));
+  // Written in place (not temp+rename) so permissions, ownership and hard
+  // links of the user's file are preserved. An existing file is opened with
+  // r+ rather than w: Windows refuses to open hidden/system files for "w"
+  // (EPERM), and r+ never truncates before the new content is ready.
+  let fd: number;
+  try {
+    fd = fs.openSync(filePath, 'r+');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    fd = fs.openSync(filePath, 'w');
+  }
+  try {
+    writeAllAndSync(fd, encoded.data);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return encoded.encoding;
+}
+
+/**
+ * Writes app-owned state via an fsynced temp file + rename, so a crash or
+ * power loss leaves either the old or the new content, never a torn file.
+ */
 function writeFileAtomic(filePath: string, content: string): void {
   const tmpPath = `${filePath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, content, 'utf8');
+  const fd = fs.openSync(tmpPath, 'w');
+  try {
+    writeAllAndSync(fd, Buffer.from(content, 'utf8'));
+  } finally {
+    fs.closeSync(fd);
+  }
   try {
     fs.renameSync(tmpPath, filePath);
   } catch {
-    // Windows can refuse the rename while the target is briefly locked.
-    fs.writeFileSync(filePath, content, 'utf8');
+    // Windows can refuse the rename while the target is briefly locked
+    // (antivirus, indexer). Retry once in place, synced.
+    const target = fs.openSync(filePath, 'w');
+    try {
+      writeAllAndSync(target, Buffer.from(content, 'utf8'));
+    } finally {
+      fs.closeSync(target);
+    }
     try {
       fs.unlinkSync(tmpPath);
     } catch {
@@ -503,16 +631,34 @@ function applyEol(text: string, eol: LineEnding): string {
   return eol === 'CRLF' ? normalized.replace(/\n/g, '\r\n') : normalized;
 }
 
-function readLoadedFile(targetPath: string): LoadedFilePayload {
+/**
+ * One spelling per file, so the same file opened through a symlink or with
+ * different letter case on macOS is recognised as already open. Not on
+ * Windows: native realpath there turns mapped drives into UNC paths, and
+ * tabs are already compared case-insensitively.
+ */
+function canonicalPath(p: string): string {
+  const resolved = path.resolve(p);
+  if (IS_WIN) return resolved;
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function readLoadedFile(rawPath: string): LoadedFilePayload {
+  const targetPath = canonicalPath(rawPath);
   const stat = fs.statSync(targetPath);
   const buf = fs.readFileSync(targetPath);
-  const content = decodeText(buf, detectEncoding(buf));
+  const { content, encoding } = decodeFile(buf);
   return {
     filePath: targetPath,
     title: path.basename(targetPath),
     content,
     language: detectLanguage(targetPath),
     eol: detectEol(content),
+    encoding,
     mtimeMs: stat.mtimeMs,
     size: stat.size
   };
@@ -529,7 +675,7 @@ function extractFilePathsFromArgv(
     try {
       // Relative paths are relative to the folder the launch happened in,
       // which for a second instance is not this process's cwd.
-      const resolved = path.resolve(workingDirectory, arg);
+      const resolved = canonicalPath(path.resolve(workingDirectory, arg));
       if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
         results.push(resolved);
       }
@@ -549,6 +695,7 @@ interface PersistedSessionRecord {
     draftFile: string | null;
     language: string;
     eol: LineEnding;
+    encoding?: FileEncoding;
     dirty: boolean;
   }>;
 }
@@ -581,6 +728,7 @@ function loadLegacySession(): SessionStatePayload | null {
             content: loaded.content,
             language: loaded.language,
             eol: loaded.eol,
+            encoding: loaded.encoding,
             dirty: false
           });
         }
@@ -609,6 +757,19 @@ function loadLegacySession(): SessionStatePayload | null {
   }
 }
 
+/**
+ * Draft files this process may delete when their tab is gone: only drafts
+ * named by a session file we read successfully or wrote ourselves. Anything
+ * else in the drafts folder (from a session file that failed to parse, or a
+ * tab whose restore failed) is kept, because it may be the only copy of
+ * unsaved text.
+ */
+const ownedDrafts = new Set<string>();
+/** Drafts that must never be deleted: their tab could not be restored. */
+const protectedDrafts = new Set<string>();
+/** Last content written per draft file, to skip rewriting unchanged drafts. */
+const lastDraftContent = new Map<string, string>();
+
 function loadSession(): SessionStatePayload {
   const { sessionPath, draftsDir } = getUserDataPaths();
   if (!fs.existsSync(sessionPath)) {
@@ -617,18 +778,33 @@ function loadSession(): SessionStatePayload {
     return { activeTabId: null, tabs: [] };
   }
 
+  let parsed: PersistedSessionRecord;
   try {
-    const raw = fs.readFileSync(sessionPath, 'utf8');
-    const parsed = JSON.parse(raw) as PersistedSessionRecord;
-    const tabs: EditorTab[] = [];
+    parsed = JSON.parse(fs.readFileSync(sessionPath, 'utf8')) as PersistedSessionRecord;
+    if (!parsed || !Array.isArray(parsed.tabs)) throw new Error('bad session shape');
+  } catch {
+    // Keep the unreadable file for recovery instead of overwriting it on the
+    // next save. Its drafts stay unowned, so none of them is deleted.
+    try {
+      fs.renameSync(sessionPath, `${sessionPath}.bad-${Date.now()}`);
+    } catch {
+      // ignore
+    }
+    return { activeTabId: null, tabs: [] };
+  }
 
-    for (const entry of parsed.tabs ?? []) {
-      const draftPath = entry.draftFile
-        ? path.join(draftsDir, entry.draftFile)
+  const tabs: EditorTab[] = [];
+  for (const entry of parsed.tabs) {
+    const draftFile =
+      entry && typeof entry.draftFile === 'string' && entry.draftFile
+        ? path.basename(entry.draftFile)
         : null;
-
+    if (draftFile) ownedDrafts.add(draftFile);
+    try {
+      const draftPath = draftFile ? path.join(draftsDir, draftFile) : null;
       if (draftPath && fs.existsSync(draftPath)) {
         const content = fs.readFileSync(draftPath, 'utf8');
+        lastDraftContent.set(draftFile!, content);
         tabs.push({
           id: entry.id,
           title: entry.title,
@@ -636,6 +812,7 @@ function loadSession(): SessionStatePayload {
           content,
           language: entry.language || 'plaintext',
           eol: entry.eol || detectEol(content),
+          encoding: entry.encoding,
           dirty: entry.dirty
         });
       } else if (entry.filePath && fs.existsSync(entry.filePath)) {
@@ -647,18 +824,21 @@ function loadSession(): SessionStatePayload {
           content: loaded.content,
           language: entry.language || loaded.language,
           eol: loaded.eol,
+          encoding: loaded.encoding,
           dirty: false
         });
       }
+    } catch {
+      // One bad entry must not drop the whole session; and if it had a draft,
+      // that draft must survive the next save.
+      if (draftFile) protectedDrafts.add(draftFile);
     }
-
-    return {
-      activeTabId: parsed.activeTabId ?? tabs[0]?.id ?? null,
-      tabs
-    };
-  } catch {
-    return { activeTabId: null, tabs: [] };
   }
+
+  return {
+    activeTabId: parsed.activeTabId ?? tabs[0]?.id ?? null,
+    tabs
+  };
 }
 
 function saveSession(payload: SessionStatePayload): void {
@@ -673,11 +853,11 @@ function saveSession(payload: SessionStatePayload): void {
       if (!tab.filePath || tab.dirty) {
         draftFile = `${tab.id}.txt`;
         keepDrafts.add(draftFile);
-        fs.writeFileSync(
-          path.join(draftsDir, draftFile),
-          tab.content,
-          'utf8'
-        );
+        ownedDrafts.add(draftFile);
+        if (lastDraftContent.get(draftFile) !== tab.content) {
+          writeFileAtomic(path.join(draftsDir, draftFile), tab.content);
+          lastDraftContent.set(draftFile, tab.content);
+        }
       }
       persistedTabs.push({
         id: tab.id,
@@ -686,25 +866,29 @@ function saveSession(payload: SessionStatePayload): void {
         draftFile,
         language: tab.language,
         eol: tab.eol,
+        encoding: tab.encoding,
         dirty: tab.dirty
       });
-    }
-
-    for (const existing of fs.readdirSync(draftsDir)) {
-      if (!keepDrafts.has(existing)) {
-        try {
-          fs.unlinkSync(path.join(draftsDir, existing));
-        } catch {
-          // ignore
-        }
-      }
     }
 
     const record: PersistedSessionRecord = {
       activeTabId: payload.activeTabId,
       tabs: persistedTabs
     };
+    // The session file is written before stale drafts are removed, so a crash
+    // in between never leaves a session pointing at deleted drafts.
     writeFileAtomic(sessionPath, JSON.stringify(record, null, 2));
+
+    for (const draftFile of [...ownedDrafts]) {
+      if (keepDrafts.has(draftFile) || protectedDrafts.has(draftFile)) continue;
+      try {
+        fs.unlinkSync(path.join(draftsDir, draftFile));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') continue;
+      }
+      ownedDrafts.delete(draftFile);
+      lastDraftContent.delete(draftFile);
+    }
   } catch {
     // non-fatal
   }
@@ -778,19 +962,50 @@ function setupMacApplicationMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-function openFilePathInApp(filePath: string): void {
+function reportOpenFailures(failures: Array<{ filePath: string; message: string }>): void {
+  if (failures.length === 0) return;
+  const detail = failures.map((f) => `${f.filePath}\n  ${f.message}`).join('\n\n');
+  // showErrorBox is safe to call before the app is ready.
+  dialog.showErrorBox(
+    failures.length === 1 ? 'Could not open file' : 'Could not open some files',
+    detail
+  );
+}
+
+function readForOpen(
+  filePath: string,
+  failures: Array<{ filePath: string; message: string }>
+): LoadedFilePayload | null {
   try {
-    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return;
-    const loaded = readLoadedFile(filePath);
-    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading()) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-      mainWindow.webContents.send('notepad:open-file', loaded);
-    } else {
-      pendingInitialFiles.push(loaded);
+    return readLoadedFile(filePath);
+  } catch (err) {
+    failures.push({ filePath, message: (err as Error).message });
+    return null;
+  }
+}
+
+/** Single route for files opened from the shell, argv, Dock or Finder. */
+function openFilePathsInApp(filePaths: string[]): void {
+  const failures: Array<{ filePath: string; message: string }> = [];
+  const loaded = filePaths
+    .map((p) => readForOpen(p, failures))
+    .filter((f): f is LoadedFilePayload => f !== null);
+  reportOpenFailures(failures);
+  if (loaded.length === 0) return;
+
+  const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  if (win && rendererReady) {
+    if (win.isMinimized()) win.restore();
+    win.focus();
+    for (const file of loaded) win.webContents.send('notepad:open-file', file);
+  } else {
+    pendingInitialFiles.push(...loaded);
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.focus();
+    } else if (app.isReady()) {
+      createWindow();
     }
-  } catch {
-    // ignore unreadable file
   }
 }
 
@@ -821,6 +1036,12 @@ function createWindow(): void {
   });
 
   mainWindow = win;
+  rendererReady = false;
+  // A reload restarts the renderer's session restore; queue files until it
+  // asks for them again.
+  win.webContents.on('did-start-loading', () => {
+    if (mainWindow === win) rendererReady = false;
+  });
   if (!isMac) {
     win.setMenuBarVisibility(false);
   }
@@ -861,7 +1082,10 @@ function createWindow(): void {
     }
   });
   win.on('closed', () => {
-    if (mainWindow === win) mainWindow = null;
+    if (mainWindow === win) {
+      mainWindow = null;
+      rendererReady = false;
+    }
   });
 
   const devServerUrl = process.env.VITE_DEV_SERVER_URL;
@@ -888,12 +1112,16 @@ if (!gotSingleInstanceLock) {
   app.quit();
 } else {
   app.on('second-instance', (_event, argv, workingDirectory) => {
-    if (mainWindow) {
+    const files = extractFilePathsFromArgv(argv, workingDirectory);
+    if (files.length > 0) {
+      openFilePathsInApp(files);
+      return;
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
-      for (const filePath of extractFilePathsFromArgv(argv, workingDirectory)) {
-        openFilePathInApp(filePath);
-      }
+    } else if (app.isReady()) {
+      createWindow();
     }
   });
 }
@@ -901,10 +1129,8 @@ if (!gotSingleInstanceLock) {
 // macOS Finder "Open With" / Dock drag-and-drop
 app.on('open-file', (event, filePath) => {
   event.preventDefault();
-  openFilePathInApp(filePath);
-  if (app.isReady() && BrowserWindow.getAllWindows().length === 0) {
-    createWindow();
-  }
+  // Before ready this only queues the file; the first window picks it up.
+  openFilePathsInApp([canonicalPath(filePath)]);
 });
 
 if (process.platform === 'win32') {
@@ -934,15 +1160,18 @@ app.whenReady().then(() => {
 
   setupMacApplicationMenu();
 
-  for (const filePath of extractFilePathsFromArgv(process.argv)) {
-    try {
-      pendingInitialFiles.push(readLoadedFile(filePath));
-    } catch {
-      // ignore
+  {
+    const failures: Array<{ filePath: string; message: string }> = [];
+    for (const filePath of extractFilePathsFromArgv(process.argv)) {
+      const loaded = readForOpen(filePath, failures);
+      if (loaded) pendingInitialFiles.push(loaded);
     }
+    reportOpenFailures(failures);
   }
 
-  ipcMain.handle('notepad:getInitialFiles', () => {
+  // Called by the renderer after it has restored the session.
+  ipcMain.handle('notepad:getInitialFiles', (e) => {
+    if (mainWindow && e.sender === mainWindow.webContents) rendererReady = true;
     return pendingInitialFiles.splice(0, pendingInitialFiles.length);
   });
 
@@ -958,14 +1187,11 @@ app.whenReady().then(() => {
           title: 'Open File(s)'
         });
     if (res.canceled || res.filePaths.length === 0) return [];
-    const loaded: LoadedFilePayload[] = [];
-    for (const p of res.filePaths) {
-      try {
-        loaded.push(readLoadedFile(p));
-      } catch {
-        // skip unreadable
-      }
-    }
+    const failures: Array<{ filePath: string; message: string }> = [];
+    const loaded = res.filePaths
+      .map((p) => readForOpen(p, failures))
+      .filter((f): f is LoadedFilePayload => f !== null);
+    reportOpenFailures(failures);
     return loaded;
   });
 
@@ -999,14 +1225,15 @@ app.whenReady().then(() => {
 
   ipcMain.handle(
     'file:write',
-    (_e, filePath: string, content: string, eol: LineEnding) => {
+    (_e, filePath: string, content: string, eol: LineEnding, encoding?: FileEncoding) => {
       markSelfWrite(filePath);
-      writeTextFile(filePath, applyEol(content, eol));
+      const written = writeTextFile(filePath, applyEol(content, eol), encoding);
       const stat = fs.statSync(filePath);
       return {
         filePath,
         title: path.basename(filePath),
         language: detectLanguage(filePath),
+        encoding: written,
         mtimeMs: stat.mtimeMs,
         size: stat.size
       };
@@ -1015,7 +1242,13 @@ app.whenReady().then(() => {
 
   ipcMain.handle(
     'dialog:saveFile',
-    async (e, defaultName: string, content: string, eol: LineEnding) => {
+    async (
+      e,
+      defaultName: string,
+      content: string,
+      eol: LineEnding,
+      encoding?: FileEncoding
+    ) => {
       const win =
         BrowserWindow.fromWebContents(e.sender) ?? mainWindow ?? undefined;
       const res = win
@@ -1029,12 +1262,15 @@ app.whenReady().then(() => {
           });
       if (res.canceled || !res.filePath) return null;
       markSelfWrite(res.filePath);
-      writeTextFile(res.filePath, applyEol(content, eol));
+      // Save As keeps the tab's encoding (UTF-8 for a new tab), not whatever
+      // the overwritten file happened to use.
+      const written = writeTextFile(res.filePath, applyEol(content, eol), encoding ?? 'utf8');
       const stat = fs.statSync(res.filePath);
       return {
         filePath: res.filePath,
         title: path.basename(res.filePath),
         language: detectLanguage(res.filePath),
+        encoding: written,
         mtimeMs: stat.mtimeMs,
         size: stat.size
       };
@@ -1047,6 +1283,13 @@ app.whenReady().then(() => {
 
   ipcMain.handle('session:save', (_e, payload: SessionStatePayload) => {
     saveSession(payload);
+  });
+
+  // Synchronous variant for the renderer's beforeunload: the debounced save
+  // may not have run yet when the window closes.
+  ipcMain.on('session:saveSync', (e, payload: SessionStatePayload) => {
+    saveSession(payload);
+    e.returnValue = true;
   });
 
   ipcMain.handle('shell:revealInExplorer', (_e, targetPath: string) => {

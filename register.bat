@@ -6,6 +6,7 @@ setlocal
 
 set "EXE="
 if exist "%~dp0release\MyNotepad-win32-x64\MyNotepad.exe" set "EXE=%~dp0release\MyNotepad-win32-x64\MyNotepad.exe"
+if not defined EXE if exist "%~dp0release\MyNotepad-win32-arm64\MyNotepad.exe" set "EXE=%~dp0release\MyNotepad-win32-arm64\MyNotepad.exe"
 if not defined EXE if exist "%~dp0MyNotepad.exe" set "EXE=%~dp0MyNotepad.exe"
 
 if not defined EXE (

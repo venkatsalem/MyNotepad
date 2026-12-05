@@ -477,6 +477,7 @@ export const App: React.FC = () => {
               content: file.content,
               language: file.language,
               eol: file.eol,
+              encoding: file.encoding,
               dirty: false
             };
             recordDiskSnapshot(tab.id, file);
@@ -490,6 +491,7 @@ export const App: React.FC = () => {
               content: file.content,
               language: file.language,
               eol: file.eol,
+              encoding: file.encoding,
               dirty: false
             };
             recordDiskSnapshot(tab.id, file);
@@ -555,6 +557,7 @@ export const App: React.FC = () => {
                 content: loaded.content,
                 language: loaded.language,
                 eol: loaded.eol,
+                encoding: loaded.encoding,
                 dirty: false
               }
             : t
@@ -717,10 +720,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      const [session, initialFiles] = await Promise.all([
-        window.myNotepad.loadSession(),
-        window.myNotepad.getInitialFiles()
-      ]);
+      const session = await window.myNotepad.loadSession();
       if (cancelled) return;
 
       let restoredTabs = session.tabs;
@@ -784,6 +784,10 @@ export const App: React.FC = () => {
       setActiveTabId(nextActiveId || restoredTabs[0].id);
       setSessionLoaded(true);
 
+      // Only now: this call also tells the main process the renderer is ready
+      // for shell-opened files, which must not race the restore above.
+      const initialFiles = await window.myNotepad.getInitialFiles();
+      if (cancelled) return;
       if (initialFiles.length > 0) {
         openLoadedFiles(initialFiles);
       }
@@ -870,6 +874,26 @@ export const App: React.FC = () => {
     setActiveTabId(activeDiskPrompt.tabId);
   }, [activeDiskPrompt?.tabId, activeDiskPrompt?.kind, tabs.length]);
 
+  // Flush the latest edits when the window closes or reloads: the debounced
+  // save below may not have run for the last keystrokes.
+  const sessionLoadedRef = useRef(false);
+  sessionLoadedRef.current = sessionLoaded;
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      if (!sessionLoadedRef.current) return;
+      try {
+        window.myNotepad.saveSessionSync({
+          activeTabId: activeTabIdRef.current,
+          tabs: tabsRef.current
+        });
+      } catch {
+        // never block closing
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
+
   // Persist session + drafts on changes (debounced)
   useEffect(() => {
     if (!sessionLoaded) return;
@@ -925,59 +949,81 @@ export const App: React.FC = () => {
 
   const saveTab = useCallback(
     async (tab: EditorTab, forceSaveAs = false): Promise<boolean> => {
-      if (tab.filePath && !forceSaveAs) {
-        const res = await window.myNotepad.writeFile(
-          tab.filePath,
+      // Edits typed while the save was in flight keep the tab dirty.
+      const markSaved = (
+        t: EditorTab,
+        changes: Partial<EditorTab>
+      ): EditorTab =>
+        t.content === tab.content && t.eol === tab.eol
+          ? { ...t, ...changes, dirty: false }
+          : { ...t, ...changes };
+
+      try {
+        if (tab.filePath && !forceSaveAs) {
+          const res = await window.myNotepad.writeFile(
+            tab.filePath,
+            tab.content,
+            tab.eol,
+            tab.encoding
+          );
+          recordDiskSnapshot(tab.id, {
+            filePath: res.filePath,
+            content: tab.content,
+            eol: tab.eol,
+            mtimeMs: res.mtimeMs,
+            size: res.size
+          });
+          setDiskPromptQueue((prev) => prev.filter((p) => p.tabId !== tab.id));
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.id === tab.id
+                ? markSaved(t, {
+                    title: res.title,
+                    language: res.language,
+                    encoding: res.encoding
+                  })
+                : t
+            )
+          );
+          return true;
+        }
+
+        const saved = await window.myNotepad.saveFileDialog(
+          tab.title,
           tab.content,
-          tab.eol
+          tab.eol,
+          tab.encoding
         );
+        if (!saved) return false;
+
         recordDiskSnapshot(tab.id, {
-          filePath: res.filePath,
+          filePath: saved.filePath,
           content: tab.content,
           eol: tab.eol,
-          mtimeMs: res.mtimeMs,
-          size: res.size
+          mtimeMs: saved.mtimeMs,
+          size: saved.size
         });
         setDiskPromptQueue((prev) => prev.filter((p) => p.tabId !== tab.id));
         setTabs((prev) =>
           prev.map((t) =>
             t.id === tab.id
-              ? { ...t, title: res.title, language: res.language, dirty: false }
+              ? markSaved(t, {
+                  filePath: saved.filePath,
+                  title: saved.title,
+                  language: saved.language,
+                  encoding: saved.encoding
+                })
               : t
           )
         );
         return true;
+      } catch (err) {
+        const raw = err instanceof Error ? err.message : String(err);
+        // ipcRenderer.invoke wraps main-process errors in a long prefix.
+        const message = raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+        window.alert(`Could not save "${tab.title}".\n\n${message}`);
+        return false;
       }
-
-      const saved = await window.myNotepad.saveFileDialog(
-        tab.title,
-        tab.content,
-        tab.eol
-      );
-      if (!saved) return false;
-
-      recordDiskSnapshot(tab.id, {
-        filePath: saved.filePath,
-        content: tab.content,
-        eol: tab.eol,
-        mtimeMs: saved.mtimeMs,
-        size: saved.size
-      });
-      setDiskPromptQueue((prev) => prev.filter((p) => p.tabId !== tab.id));
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.id === tab.id
-            ? {
-                ...t,
-                filePath: saved.filePath,
-                title: saved.title,
-                language: saved.language,
-                dirty: false
-              }
-            : t
-        )
-      );
-      return true;
     },
     [recordDiskSnapshot]
   );
@@ -1026,7 +1072,7 @@ export const App: React.FC = () => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = IS_MAC ? e.metaKey : e.ctrlKey;
       const key = e.key.toLowerCase();
-      if (mod && e.altKey && key === 'f') {
+      if (mod && e.altKey && e.code === 'KeyF') {
         e.preventDefault();
         openFindBarRef.current(true);
       } else if (mod && !e.altKey && key === 'f') {
@@ -1073,7 +1119,7 @@ export const App: React.FC = () => {
         e.preventDefault();
         const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
         if (cur?.filePath) void reloadTabFromDisk(cur);
-      } else if (e.altKey && !e.metaKey && !e.ctrlKey && key === 'z') {
+      } else if (e.altKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyZ') {
         e.preventDefault();
         setWordWrap((v) => !v);
       }
@@ -1396,14 +1442,25 @@ export const App: React.FC = () => {
             if (!p) return null;
             try {
               return await window.myNotepad.readFile(p);
-            } catch {
-              return null;
+            } catch (err) {
+              const raw = err instanceof Error ? err.message : String(err);
+              return {
+                failed: `${f.name}: ${raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`
+              };
             }
           })
-        ).then((loaded) => {
+        ).then((results) => {
+          const failed = results
+            .filter((x): x is { failed: string } => x !== null && 'failed' in x)
+            .map((x) => x.failed);
           openLoadedFiles(
-            loaded.filter((x): x is LoadedFilePayload => x !== null)
+            results.filter(
+              (x): x is LoadedFilePayload => x !== null && !('failed' in x)
+            )
           );
+          if (failed.length > 0) {
+            window.alert(`Could not open:\n\n${failed.join('\n')}`);
+          }
         });
       }}
     >
