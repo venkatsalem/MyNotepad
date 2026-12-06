@@ -20,6 +20,7 @@ const execFileAsync = promisify(execFile);
 import {
   EditorTab,
   FileEncoding,
+  FileDetailsPayload,
   FileStatInfo,
   LineEnding,
   LoadedFilePayload,
@@ -1290,6 +1291,41 @@ app.whenReady().then(() => {
   ipcMain.on('session:saveSync', (e, payload: SessionStatePayload) => {
     saveSession(payload);
     e.returnValue = true;
+  });
+
+  ipcMain.handle('file:getDetails', (_e, filePath: string): FileDetailsPayload => {
+    if (typeof filePath !== 'string' || !filePath) return { exists: false };
+    try {
+      const lst = fs.lstatSync(filePath);
+      const st = fs.statSync(filePath);
+      if (!st.isFile()) return { exists: false };
+      let realPath: string | undefined;
+      try {
+        const real = fs.realpathSync.native(filePath);
+        if (real !== filePath) realPath = real;
+      } catch {
+        // unresolved: leave out
+      }
+      let readOnly = (st.mode & 0o200) === 0;
+      try {
+        fs.accessSync(filePath, fs.constants.W_OK);
+      } catch {
+        readOnly = true;
+      }
+      return {
+        exists: true,
+        realPath,
+        isSymlink: lst.isSymbolicLink(),
+        size: st.size,
+        createdMs: st.birthtimeMs || undefined,
+        modifiedMs: st.mtimeMs,
+        accessedMs: st.atimeMs,
+        readOnly,
+        note: /^\\/.test(filePath) ? 'Network location' : undefined
+      };
+    } catch {
+      return { exists: false };
+    }
   });
 
   ipcMain.handle('shell:revealInExplorer', (_e, targetPath: string) => {

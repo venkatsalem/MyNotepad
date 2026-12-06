@@ -887,3 +887,58 @@ body,
   outline: 1px solid rgba(255, 150, 50, 0.9);
   border-radius: 2px;
 }
+
+/* File details popup */
+.file-info-modal {
+  width: min(620px, 92vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+.file-info-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.file-info-body {
+  overflow-y: auto;
+  padding: 0 2px 6px;
+}
+.file-info-body h4 {
+  margin: 10px 0 4px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.6;
+  border-bottom: 1px solid var(--border, rgba(128, 128, 128, 0.3));
+  padding-bottom: 3px;
+}
+.file-info-row {
+  display: grid;
+  grid-template-columns: 130px 1fr 24px;
+  gap: 8px;
+  align-items: center;
+  padding: 2px 0;
+  font-size: 13px;
+}
+.file-info-label {
+  opacity: 0.7;
+}
+.file-info-value {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.file-info-muted {
+  opacity: 0.6;
+}
+.file-info-copy {
+  opacity: 0.45;
+}
+.file-info-row:hover .file-info-copy {
+  opacity: 1;
+}
+.file-info-warn {
+  margin: 4px 0;
+  font-size: 12.5px;
+  color: #d9534f;
+}

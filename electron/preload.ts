@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import {
+  FileDetailsPayload,
   FileEncoding,
   FileStatInfo,
   LineEnding,
@@ -41,6 +42,7 @@ export interface MyNotepadApi {
   /** Blocking save for beforeunload, when an async save would not finish. */
   saveSessionSync: (payload: SessionStatePayload) => void;
   revealInExplorer: (targetPath: string) => Promise<void>;
+  getFileDetails: (filePath: string) => Promise<FileDetailsPayload>;
   setThemeSource: (source: 'system' | 'light' | 'dark') => Promise<void>;
   setTitle: (title: string) => Promise<void>;
   getInstalledGoogleFonts: () => Promise<string[]>;
@@ -72,6 +74,7 @@ const api: MyNotepadApi = {
   },
   revealInExplorer: (targetPath) =>
     ipcRenderer.invoke('shell:revealInExplorer', targetPath),
+  getFileDetails: (filePath) => ipcRenderer.invoke('file:getDetails', filePath),
   setThemeSource: (source) => ipcRenderer.invoke('theme:setSource', source),
   setTitle: (title) => ipcRenderer.invoke('window:setTitle', title),
   getInstalledGoogleFonts: () =>

@@ -39,3 +39,18 @@ export interface SessionStatePayload {
   activeTabId: string | null;
   tabs: EditorTab[];
 }
+
+/** Read-only facts about a file on disk, for the File Details popup. */
+export interface FileDetailsPayload {
+  exists: boolean;
+  /** Real path when the opened path is a symlink / differs in spelling. */
+  realPath?: string;
+  isSymlink?: boolean;
+  size?: number;
+  createdMs?: number;
+  modifiedMs?: number;
+  accessedMs?: number;
+  readOnly?: boolean;
+  /** Free-form note such as "Network location". */
+  note?: string;
+}

@@ -11,6 +11,7 @@ import {
   Copy,
   FilePlus,
   FolderOpen,
+  Info,
   Map as MapIcon,
   Minus,
   Monitor,
@@ -29,6 +30,7 @@ import {
   WrapText,
   X
 } from 'lucide-react';
+import { FileDetailsModal, encodingLabel } from './FileDetailsModal';
 import {
   AVAILABLE_LANGUAGES,
   detectLanguageFromPath
@@ -240,6 +242,7 @@ export const App: React.FC = () => {
   const [tabs, setTabs] = useState<EditorTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>('');
   const [sessionLoaded, setSessionLoaded] = useState(false);
+  const [detailsTab, setDetailsTab] = useState<EditorTab | null>(null);
 
   const [cursorPos, setCursorPos] = useState({ line: 1, column: 1, selected: 0 });
   const [isDragOver, setIsDragOver] = useState(false);
@@ -1119,6 +1122,10 @@ export const App: React.FC = () => {
         e.preventDefault();
         const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
         if (cur?.filePath) void reloadTabFromDisk(cur);
+      } else if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.key === 'Enter') {
+        e.preventDefault();
+        const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        if (cur) setDetailsTab(cur);
       } else if (e.altKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyZ') {
         e.preventDefault();
         setWordWrap((v) => !v);
@@ -2031,7 +2038,17 @@ export const App: React.FC = () => {
               >
                 {activeTab.eol}
               </button>
-              <span>UTF-8</span>
+              <span title="File encoding. Files are saved back in the encoding they were opened with.">
+                {encodingLabel(activeTab.encoding)}
+              </span>
+              <button
+                type="button"
+                className="status-pill-btn"
+                title={`File details (${ALT_LABEL}Enter)`}
+                onClick={() => setDetailsTab(activeTab)}
+              >
+                <Info size={12} />
+              </button>
               <select
                 className="status-select"
                 value={activeTab.language}
@@ -2058,6 +2075,15 @@ export const App: React.FC = () => {
           )}
         </div>
       </div>
+
+      {detailsTab && (
+        <FileDetailsModal
+          tab={tabs.find((t) => t.id === detailsTab.id) ?? detailsTab}
+          revealLabel={REVEAL_LABEL}
+          onReveal={(p) => void window.myNotepad.revealInExplorer(p)}
+          onClose={() => setDetailsTab(null)}
+        />
+      )}
 
       {/* Tab Right-Click Context Menu */}
       {tabMenu && (
@@ -2153,6 +2179,15 @@ export const App: React.FC = () => {
             }}
           >
             <FolderOpen size={13} /> {REVEAL_LABEL}
+          </button>
+          <button
+            className="context-menu-item"
+            onClick={() => {
+              setDetailsTab(tabMenu.tab);
+              setTabMenu(null);
+            }}
+          >
+            <Info size={13} /> File Details...
           </button>
         </div>
       )}
