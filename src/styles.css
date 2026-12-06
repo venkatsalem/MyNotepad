@@ -14,6 +14,7 @@
   --accent-hover: #4683f5;
   --dirty-dot: #d19a66;
   --danger: #e06c75;
+  --text-scale: 1;
   --font-ui: 'Google Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
 }
 
@@ -50,7 +51,7 @@ body,
   background: var(--bg-root);
   color: var(--text-primary);
   font-family: var(--font-ui);
-  font-size: 13px;
+  font-size: round(nearest, calc(13px * var(--text-scale, 1)), 1px);
   -webkit-font-smoothing: auto;
 }
 
@@ -92,14 +93,14 @@ body,
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 26px;
+  min-height: 26px;
   padding: 0 8px;
   border-radius: 5px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-primary);
   font-family: inherit;
-  font-size: 12px;
+  font-size: round(nearest, calc(12px * var(--text-scale, 1)), 1px);
   cursor: pointer;
   transition: background 0.12s, border-color 0.12s;
 }
@@ -131,7 +132,7 @@ body,
   align-items: stretch;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
-  height: 34px;
+  min-height: 34px;
   flex-shrink: 0;
   user-select: none;
 }
@@ -164,7 +165,7 @@ body,
   background: var(--bg-tab-inactive);
   border-right: 1px solid var(--border);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: round(nearest, calc(12px * var(--text-scale, 1)), 1px);
   cursor: pointer;
   position: relative;
   flex-shrink: 0;
@@ -215,7 +216,7 @@ body,
   flex: 1;
   min-width: 60px;
   width: 100%;
-  height: 22px;
+  min-height: 22px;
   padding: 0 5px;
   border-radius: 3px;
   border: 1px solid var(--accent);
@@ -287,7 +288,7 @@ body,
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 14px;
+  font-size: round(nearest, calc(14px * var(--text-scale, 1)), 1px);
   font-weight: 600;
   color: var(--text-primary);
   pointer-events: none;
@@ -300,12 +301,12 @@ body,
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  height: 26px;
+  min-height: 26px;
   padding: 0 10px;
   background: var(--bg-panel);
   border-top: 1px solid var(--border);
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: round(nearest, calc(11.5px * var(--text-scale, 1)), 1px);
   flex-shrink: 0;
   user-select: none;
 }
@@ -330,7 +331,7 @@ body,
   background: transparent;
   color: var(--text-secondary);
   font-family: inherit;
-  font-size: 11.5px;
+  font-size: round(nearest, calc(11.5px * var(--text-scale, 1)), 1px);
   padding: 2px 6px;
   border-radius: 4px;
   cursor: pointer;
@@ -347,7 +348,7 @@ body,
   border: 1px solid transparent;
   border-radius: 4px;
   font-family: inherit;
-  font-size: 11.5px;
+  font-size: round(nearest, calc(11.5px * var(--text-scale, 1)), 1px);
   padding: 1px 4px;
   cursor: pointer;
   outline: none;
@@ -389,7 +390,7 @@ body,
   background: transparent;
   color: var(--text-primary);
   font-family: inherit;
-  font-size: 12px;
+  font-size: round(nearest, calc(12px * var(--text-scale, 1)), 1px);
   text-align: left;
   cursor: pointer;
 }
@@ -434,13 +435,13 @@ body,
 }
 
 .modal-title {
-  font-size: 14px;
+  font-size: round(nearest, calc(14px * var(--text-scale, 1)), 1px);
   font-weight: 600;
   color: var(--text-primary);
 }
 
 .modal-body {
-  font-size: 12.5px;
+  font-size: round(nearest, calc(12.5px * var(--text-scale, 1)), 1px);
   color: var(--text-secondary);
   line-height: 1.45;
 }
@@ -458,7 +459,7 @@ body,
   background: var(--bg-elevated);
   color: var(--text-primary);
   font-family: inherit;
-  font-size: 12px;
+  font-size: round(nearest, calc(12px * var(--text-scale, 1)), 1px);
   cursor: pointer;
 }
 
@@ -499,7 +500,7 @@ body,
 }
 
 .setting-label {
-  font-size: 12px;
+  font-size: round(nearest, calc(12px * var(--text-scale, 1)), 1px);
   font-weight: 600;
   color: var(--text-secondary);
   text-transform: uppercase;
@@ -525,14 +526,14 @@ body,
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: 32px;
+  min-height: 32px;
   padding: 0 10px;
   border-radius: 5px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
   font-family: inherit;
-  font-size: 12.5px;
+  font-size: round(nearest, calc(12.5px * var(--text-scale, 1)), 1px);
   font-weight: 500;
   cursor: pointer;
 }
@@ -581,26 +582,26 @@ body,
 }
 
 .style-choice-title {
-  font-size: 13px;
+  font-size: round(nearest, calc(13px * var(--text-scale, 1)), 1px);
   font-weight: 600;
 }
 
 .style-choice-desc {
-  font-size: 11.5px;
+  font-size: round(nearest, calc(11.5px * var(--text-scale, 1)), 1px);
   color: var(--text-secondary);
   line-height: 1.35;
 }
 
 .setting-select {
   width: 100%;
-  height: 34px;
+  min-height: 34px;
   padding: 0 10px;
   border-radius: 7px;
   border: 1px solid var(--border);
   background: var(--bg-root);
   color: var(--text-primary);
   font-family: inherit;
-  font-size: 12.5px;
+  font-size: round(nearest, calc(12.5px * var(--text-scale, 1)), 1px);
   cursor: pointer;
   outline: none;
 }
@@ -644,13 +645,13 @@ body,
 }
 
 :root[data-style='classic'] .tool-btn {
-  height: 31px;
+  min-height: 31px;
   padding: 0 10px;
   border-radius: 2px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
-  font-size: 12.5px;
+  font-size: round(nearest, calc(12.5px * var(--text-scale, 1)), 1px);
   font-weight: 500;
 }
 
@@ -676,7 +677,7 @@ body,
 }
 
 :root[data-style='classic'] .tab-bar {
-  height: 38px;
+  min-height: 38px;
   padding: 4px 6px 0 6px;
   border-bottom: 2px solid var(--border-strong);
   gap: 3px;
@@ -693,7 +694,7 @@ body,
   border-bottom: none;
   border-top-left-radius: 3px;
   border-top-right-radius: 3px;
-  font-size: 12.5px;
+  font-size: round(nearest, calc(12.5px * var(--text-scale, 1)), 1px);
 }
 
 :root[data-style='classic'] .tab-item.active {
@@ -716,10 +717,10 @@ body,
 }
 
 :root[data-style='classic'] .status-bar {
-  height: 30px;
+  min-height: 30px;
   padding: 0 10px;
   border-top: 2px solid var(--border-strong);
-  font-size: 12px;
+  font-size: round(nearest, calc(12px * var(--text-scale, 1)), 1px);
 }
 
 :root[data-style='classic'] .status-select,
@@ -728,7 +729,7 @@ body,
   border-radius: 2px;
   background: var(--bg-elevated);
   padding: 2px 7px;
-  font-size: 12px;
+  font-size: round(nearest, calc(12px * var(--text-scale, 1)), 1px);
 }
 
 :root[data-style='classic'] .modal-card,
@@ -769,7 +770,7 @@ body,
   display: flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
+  min-height: 24px;
   padding: 0 6px;
   border-radius: 4px;
   border: 1px solid var(--border-strong);
@@ -790,13 +791,13 @@ body,
   background: transparent;
   color: var(--text-primary);
   font-family: inherit;
-  font-size: 12px;
+  font-size: round(nearest, calc(12px * var(--text-scale, 1)), 1px);
   outline: none;
 }
 
 .find-replace-input {
   width: 130px;
-  height: 24px;
+  min-height: 24px;
   padding: 0 6px;
   border-radius: 4px;
   border: 1px solid var(--border-strong);
@@ -808,7 +809,7 @@ body,
 }
 
 .find-count {
-  font-size: 11px;
+  font-size: round(nearest, calc(11px * var(--text-scale, 1)), 1px);
   color: var(--text-muted);
   white-space: nowrap;
   user-select: none;
@@ -820,13 +821,13 @@ body,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 24px;
+  min-height: 24px;
   border-radius: 4px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
   font-family: inherit;
-  font-size: 11.5px;
+  font-size: round(nearest, calc(11.5px * var(--text-scale, 1)), 1px);
   cursor: pointer;
   flex-shrink: 0;
 }
@@ -906,7 +907,7 @@ body,
 }
 .file-info-body h4 {
   margin: 10px 0 4px;
-  font-size: 11px;
+  font-size: round(nearest, calc(11px * var(--text-scale, 1)), 1px);
   text-transform: uppercase;
   letter-spacing: 0.04em;
   opacity: 0.6;
@@ -919,7 +920,7 @@ body,
   gap: 8px;
   align-items: center;
   padding: 2px 0;
-  font-size: 13px;
+  font-size: round(nearest, calc(13px * var(--text-scale, 1)), 1px);
 }
 .file-info-label {
   opacity: 0.7;
@@ -939,6 +940,6 @@ body,
 }
 .file-info-warn {
   margin: 4px 0;
-  font-size: 12.5px;
+  font-size: round(nearest, calc(12.5px * var(--text-scale, 1)), 1px);
   color: #d9534f;
 }

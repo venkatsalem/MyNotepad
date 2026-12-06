@@ -46,6 +46,10 @@ export interface MyNotepadApi {
   setThemeSource: (source: 'system' | 'light' | 'dark') => Promise<void>;
   setTitle: (title: string) => Promise<void>;
   getInstalledGoogleFonts: () => Promise<string[]>;
+  getTextScaleFactor: () => Promise<number>;
+  onTextScaleFactorChanged: (
+    callback: (scale: number) => void
+  ) => () => void;
   onOpenFileFromShell: (
     callback: (file: LoadedFilePayload) => void
   ) => () => void;
@@ -79,6 +83,15 @@ const api: MyNotepadApi = {
   setTitle: (title) => ipcRenderer.invoke('window:setTitle', title),
   getInstalledGoogleFonts: () =>
     ipcRenderer.invoke('fonts:getInstalledGoogleFonts'),
+  getTextScaleFactor: () => ipcRenderer.invoke('display:getTextScaleFactor'),
+  onTextScaleFactorChanged: (callback) => {
+    const handler = (_e: Electron.IpcRendererEvent, scale: number) =>
+      callback(scale);
+    ipcRenderer.on('display:text-scale-changed', handler);
+    return () => {
+      ipcRenderer.removeListener('display:text-scale-changed', handler);
+    };
+  },
   onOpenFileFromShell: (callback) => {
     const handler = (_e: Electron.IpcRendererEvent, file: LoadedFilePayload) =>
       callback(file);

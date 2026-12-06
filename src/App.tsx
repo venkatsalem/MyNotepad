@@ -232,6 +232,8 @@ export const App: React.FC = () => {
     const n = Number(localStorage.getItem('mynotepad.fontSize'));
     return Number.isFinite(n) && n >= 10 && n <= 32 ? n : 14;
   });
+  const [textScaleFactor, setTextScaleFactor] = useState<number>(1);
+  const effectiveEditorFontSize = Math.round(fontSize * textScaleFactor);
   const [fontWeightPref, setFontWeightPref] = useState<FontWeightOption>(() => {
     const saved = localStorage.getItem('mynotepad.fontWeight');
     return FONT_WEIGHT_OPTIONS.some((w) => w.id === saved)
@@ -388,9 +390,37 @@ export const App: React.FC = () => {
   }, [fontFamilyPref, resolvedFontFamily]);
 
   useEffect(() => {
+    let active = true;
+    void window.myNotepad
+      .getTextScaleFactor()
+      .then((scale) => {
+        if (active && Number.isFinite(scale) && scale > 0) {
+          setTextScaleFactor(scale);
+        }
+      })
+      .catch(() => {});
+    const unsubscribe = window.myNotepad.onTextScaleFactorChanged((scale) => {
+      if (Number.isFinite(scale) && scale > 0) {
+        setTextScaleFactor(scale);
+      }
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.style.setProperty('--text-scale', String(textScaleFactor));
+  }, [textScaleFactor]);
+
+  useEffect(() => {
     localStorage.setItem('mynotepad.fontSize', String(fontSize));
-    monacoRef.current?.editor.remeasureFonts();
   }, [fontSize]);
+
+  useEffect(() => {
+    monacoRef.current?.editor.remeasureFonts();
+  }, [effectiveEditorFontSize]);
 
   useEffect(() => {
     localStorage.setItem('mynotepad.fontWeight', fontWeightPref);
@@ -399,11 +429,11 @@ export const App: React.FC = () => {
     if ('fonts' in document) {
       const primary = resolvedFontFamily.split(',')[0]?.trim() || 'monospace';
       void document.fonts
-        .load(`${fontWeightPref} ${fontSize}px ${primary}`)
+        .load(`${fontWeightPref} ${effectiveEditorFontSize}px ${primary}`)
         .catch(() => {})
         .finally(runRemeasure);
     }
-  }, [fontWeightPref, fontSize, resolvedFontFamily]);
+  }, [fontWeightPref, effectiveEditorFontSize, resolvedFontFamily]);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? null,
@@ -1579,7 +1609,7 @@ export const App: React.FC = () => {
           </button>
           <span
             style={{
-              fontSize: 11.5,
+              fontSize: Math.round(11.5 * textScaleFactor),
               color: 'var(--text-secondary)',
               minWidth: 28,
               textAlign: 'center'
@@ -1901,9 +1931,13 @@ export const App: React.FC = () => {
             theme={resolvedTheme === 'dark' ? 'vs-dark' : 'vs'}
             options={{
               fontFamily: resolvedFontFamily,
-              fontSize,
+              fontSize: effectiveEditorFontSize,
               fontWeight: fontWeightPref,
               fontLigatures: false,
+              // Monaco's default translate3d layer hinting puts the text on its own
+              // GPU layer, which makes Chromium drop ClearType (LCD) antialiasing
+              // and fall back to blurry grayscale text, especially on Windows.
+              disableLayerHinting: true,
               disableMonospaceOptimizations: !isLikelyMonospaceFont(resolvedFontFamily),
               cursorWidth: uiStyle === 'classic' ? 3 : 2,
               lineNumbersMinChars: uiStyle === 'classic' ? 5 : 4,

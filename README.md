@@ -20,6 +20,7 @@ A minimalist, Notepad++-inspired multi-tab text and code editor built with **Ele
   - Single-instance lock opens files from Explorer directly as new tabs in the running window.
   - Files are saved back in the encoding they were opened with: UTF-8, UTF-8 with BOM, UTF-16 (LE/BE), or Windows-1252 (legacy ANSI), so Windows files such as regedit exports are never converted or corrupted. An ANSI file is saved as UTF-8 only if you type characters ANSI cannot hold. Binary files are refused instead of being opened as garbled text.
   - **File Details:** click the ⓘ in the status bar, press `Alt+Enter`, or right-click a tab → *File Details…* to see the full path, size, created/modified times, read-only state, encoding, line endings, language and line/word/character counts, each copyable. The status bar now shows the file's real encoding.
+  - **Crisp text with Windows "Text size":** if you raise *Settings → Accessibility → Text size*, Windows makes the whole page render at a fractional scale (e.g. 110%) and text turns soft. MyNotepad cancels that scale and applies the same factor to its fonts in whole pixels, so text stays sharp and still follows your Text size preference. `Ctrl`/`⌘` + `=` / `-` / `0` zoom the window relative to that base.
 
 ## Keyboard Shortcuts
 

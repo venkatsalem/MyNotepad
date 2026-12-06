@@ -9,7 +9,7 @@ import {
   screen,
   shell
 } from 'electron';
-import { execFile } from 'child_process';
+import { execFile, execFileSync } from 'child_process';
 import fs from 'fs';
 import net from 'net';
 import os from 'os';
@@ -29,6 +29,36 @@ import {
 import { detectLanguage } from './language';
 
 let mainWindow: BrowserWindow | null = null;
+
+// Windows "Text size" (Settings > Accessibility) makes Chromium scale the whole
+// page: at 110% the renderer gets devicePixelRatio 1.1 even on a 100% display.
+// That fractional scale puts glyphs between device pixels, so all text renders
+// soft. An inverse page zoom maps CSS pixels back onto whole device pixels
+// while the app explicitly scales typography by TextScaleFactor in integer px.
+function readWindowsTextScaleFactor(): number {
+  if (process.platform !== 'win32') return 1;
+  try {
+    const out = execFileSync(
+      'reg.exe',
+      ['query', 'HKCU\\Software\\Microsoft\\Accessibility', '/v', 'TextScaleFactor'],
+      { windowsHide: true, encoding: 'utf8', timeout: 2000 }
+    );
+    const match = /TextScaleFactor\s+REG_DWORD\s+0x([0-9a-f]+)/i.exec(out);
+    const percent = match ? parseInt(match[1], 16) : 100;
+    if (percent > 100 && percent <= 225) return percent / 100;
+  } catch {
+    // value absent: text size is 100%
+  }
+  return 1;
+}
+
+let currentTextScaleFactor = readWindowsTextScaleFactor();
+let userZoomStep = 0;
+
+function getEffectiveZoomFactor(step = userZoomStep): number {
+  return (1 / currentTextScaleFactor) * Math.pow(1.2, step * 0.5);
+}
+
 const pendingInitialFiles: LoadedFilePayload[] = [];
 /**
  * True once the renderer has restored its session and asked for queued files
@@ -1011,6 +1041,7 @@ function openFilePathsInApp(filePaths: string[]): void {
 }
 
 function createWindow(): void {
+  userZoomStep = 0;
   const state = loadWindowState();
   const isMac = process.platform === 'darwin';
   const iconPath =
@@ -1032,7 +1063,38 @@ function createWindow(): void {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true
+      sandbox: true,
+      zoomFactor: getEffectiveZoomFactor(0)
+    }
+  });
+
+  // Handle Ctrl/Cmd+0, Ctrl/Cmd+=, Ctrl/Cmd+- relative to the compensated
+  // base zoom so user zooming works consistently and Ctrl+0 doesn't revert to 1.0.
+  win.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || !(input.control || input.meta) || input.alt) {
+      return;
+    }
+    if (!input.shift && (input.key === '0' || input.code === 'Numpad0')) {
+      event.preventDefault();
+      userZoomStep = 0;
+      win.webContents.setZoomFactor(getEffectiveZoomFactor(0));
+    } else if (
+      input.key === '=' ||
+      input.key === '+' ||
+      input.code === 'Equal' ||
+      input.code === 'NumpadAdd'
+    ) {
+      event.preventDefault();
+      userZoomStep = Math.min(10, userZoomStep + 1);
+      win.webContents.setZoomFactor(getEffectiveZoomFactor(userZoomStep));
+    } else if (
+      input.key === '-' ||
+      input.code === 'Minus' ||
+      input.code === 'NumpadSubtract'
+    ) {
+      event.preventDefault();
+      userZoomStep = Math.max(-5, userZoomStep - 1);
+      win.webContents.setZoomFactor(getEffectiveZoomFactor(userZoomStep));
     }
   });
 
@@ -1347,6 +1409,21 @@ app.whenReady().then(() => {
   ipcMain.handle('fonts:getInstalledGoogleFonts', async () => {
     return getInstalledGoogleFonts();
   });
+
+  ipcMain.handle('display:getTextScaleFactor', () => currentTextScaleFactor);
+
+  if (process.platform === 'win32') {
+    screen.on('display-metrics-changed', (_event, _display, changedMetrics) => {
+      if (!changedMetrics.includes('scaleFactor')) return;
+      const next = readWindowsTextScaleFactor();
+      if (Math.abs(next - currentTextScaleFactor) <= 1e-4) return;
+      currentTextScaleFactor = next;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.setZoomFactor(getEffectiveZoomFactor(userZoomStep));
+        mainWindow.webContents.send('display:text-scale-changed', currentTextScaleFactor);
+      }
+    });
+  }
 
   createWindow();
 
