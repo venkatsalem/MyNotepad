@@ -1068,6 +1068,16 @@ function createWindow(): void {
     }
   });
 
+  // Chromium remembers a zoom level per page URL in the profile, and that
+  // remembered level overrides the zoomFactor above (e.g. one saved while
+  // text size was different, or by an older build). Re-apply the compensated
+  // zoom on every load so a stored level can never undo it.
+  win.webContents.on('dom-ready', () => {
+    if (!win.isDestroyed()) {
+      win.webContents.setZoomFactor(getEffectiveZoomFactor(userZoomStep));
+    }
+  });
+
   // Handle Ctrl/Cmd+0, Ctrl/Cmd+=, Ctrl/Cmd+- relative to the compensated
   // base zoom so user zooming works consistently and Ctrl+0 doesn't revert to 1.0.
   win.webContents.on('before-input-event', (event, input) => {
