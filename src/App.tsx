@@ -25,12 +25,14 @@ import {
   SaveAll,
   Search,
   Settings,
+  ShieldCheck,
   Sun,
   Undo2,
   WrapText,
   X
 } from 'lucide-react';
 import { FileDetailsModal, encodingLabel } from './FileDetailsModal';
+import { VaultModal } from './VaultModal';
 import {
   AVAILABLE_LANGUAGES,
   detectLanguageFromPath
@@ -256,6 +258,7 @@ export const App: React.FC = () => {
   const [closePromptTab, setClosePromptTab] = useState<EditorTab | null>(null);
   const [diskPromptQueue, setDiskPromptQueue] = useState<DiskChangePrompt[]>([]);
   const [showSettings, setShowSettings] = useState(false);
+  const [showVault, setShowVault] = useState(false);
   const [draggedTabId, setDraggedTabId] = useState<string | null>(null);
   const [dragOverInfo, setDragOverInfo] = useState<{
     tabId: string;
@@ -1159,6 +1162,9 @@ export const App: React.FC = () => {
       } else if (e.altKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyZ') {
         e.preventDefault();
         setWordWrap((v) => !v);
+      } else if (mod && e.shiftKey && !e.altKey && e.code === 'KeyY') {
+        e.preventDefault();
+        setShowVault(true);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1626,6 +1632,15 @@ export const App: React.FC = () => {
           </button>
 
           <div className="toolbar-divider" />
+
+          <button
+            className={`tool-btn ${showVault ? 'active' : ''}`}
+            onClick={() => setShowVault(true)}
+            title={`Password Vault (${SHIFT_MOD_LABEL}Y)`}
+            aria-label="Password Vault"
+          >
+            <ShieldCheck size={15} />
+          </button>
 
           <button
             className={`tool-btn ${showSettings ? 'active' : ''}`}
@@ -2109,6 +2124,8 @@ export const App: React.FC = () => {
           )}
         </div>
       </div>
+
+      {showVault && <VaultModal onClose={() => setShowVault(false)} />}
 
       {detailsTab && (
         <FileDetailsModal

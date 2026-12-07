@@ -27,6 +27,7 @@ import {
   SessionStatePayload
 } from '../shared/types';
 import { detectLanguage } from './language';
+import { attachVaultToWindow, lockVault, registerVault } from './vault';
 
 let mainWindow: BrowserWindow | null = null;
 
@@ -1109,6 +1110,7 @@ function createWindow(): void {
   });
 
   mainWindow = win;
+  attachVaultToWindow(win);
   rendererReady = false;
   // A reload restarts the renderer's session restore; queue files until it
   // asks for them again.
@@ -1232,6 +1234,13 @@ app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
 
   setupMacApplicationMenu();
+
+  registerVault({
+    getWindow: () => mainWindow,
+    writeFileAtomic,
+    userDataDir: app.getPath('userData')
+  });
+  app.on('will-quit', () => lockVault('system'));
 
   {
     const failures: Array<{ filePath: string; message: string }> = [];

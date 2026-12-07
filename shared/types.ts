@@ -54,3 +54,33 @@ export interface FileDetailsPayload {
   /** Free-form note such as "Network location". */
   note?: string;
 }
+
+/** One password-vault entry, decrypted. Only ever lives in memory while unlocked. */
+export interface VaultEntry {
+  id: string;
+  title: string;
+  password: string;
+  notes: string;
+  createdMs: number;
+  updatedMs: number;
+}
+
+/** Fields the user edits; id and timestamps are set by the main process. */
+export interface VaultEntryInput {
+  title: string;
+  password: string;
+  notes: string;
+}
+
+export interface VaultStatus {
+  /** A vault file exists on disk. */
+  exists: boolean;
+  /** The main process currently holds the key. */
+  unlocked: boolean;
+  /** Minutes without vault activity before it locks itself. */
+  autoLockMinutes: number;
+}
+
+export type VaultResult =
+  | { ok: true; entries: VaultEntry[] }
+  | { ok: false; error: string };

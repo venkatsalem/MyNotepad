@@ -943,3 +943,194 @@ body,
   font-size: round(nearest, calc(12.5px * var(--text-scale, 1)), 1px);
   color: #d9534f;
 }
+
+/* Password vault */
+.vault-modal {
+  max-width: 420px;
+}
+.vault-modal-open {
+  max-width: none;
+  width: min(820px, 94vw);
+  height: min(560px, 86vh);
+}
+.vault-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.vault-title-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.vault-modal .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+.vault-modal .btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.vault-master,
+.vault-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.vault-form {
+  height: 100%;
+}
+.vault-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: round(nearest, calc(12px * var(--text-scale, 1)), 1px);
+  color: var(--text-secondary);
+}
+.vault-input {
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-root);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: round(nearest, calc(13px * var(--text-scale, 1)), 1px);
+  outline: none;
+}
+.vault-input:focus {
+  border-color: var(--accent);
+}
+.vault-mono {
+  font-family: 'JetBrains Mono', Consolas, monospace;
+}
+.vault-password-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.vault-notes-label {
+  flex: 1;
+  min-height: 0;
+}
+.vault-notes {
+  flex: 1;
+  min-height: 80px;
+  resize: none;
+  line-height: 1.45;
+}
+.vault-warning {
+  padding: 8px 10px;
+  border-radius: 5px;
+  border: 1px solid var(--dirty-dot);
+  color: var(--text-primary);
+  font-size: round(nearest, calc(12px * var(--text-scale, 1)), 1px);
+  line-height: 1.4;
+}
+.vault-error {
+  color: var(--danger);
+  font-size: round(nearest, calc(12.5px * var(--text-scale, 1)), 1px);
+}
+.vault-notice,
+.vault-hint {
+  color: var(--text-secondary);
+  font-size: round(nearest, calc(12px * var(--text-scale, 1)), 1px);
+}
+.vault-layout {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 240px 1fr;
+  gap: 14px;
+}
+.vault-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+.vault-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-root);
+  color: var(--text-muted);
+}
+.vault-search:focus-within {
+  border-color: var(--accent);
+}
+.vault-search input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: round(nearest, calc(12.5px * var(--text-scale, 1)), 1px);
+}
+.vault-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-root);
+  padding: 3px;
+}
+.vault-list-item {
+  display: block;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  font-family: inherit;
+  font-size: round(nearest, calc(12.5px * var(--text-scale, 1)), 1px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.vault-list-item:hover {
+  background: var(--bg-hover);
+}
+.vault-list-item.active {
+  background: var(--accent);
+  color: #fff;
+}
+.vault-empty {
+  padding: 10px 8px;
+  color: var(--text-muted);
+  font-size: round(nearest, calc(12.5px * var(--text-scale, 1)), 1px);
+}
+.vault-editor {
+  min-width: 0;
+  min-height: 0;
+}
+.vault-editor-empty {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  text-align: center;
+}
+.vault-delete {
+  margin-right: auto;
+}
+.vault-confirm-text {
+  margin-right: auto;
+  align-self: center;
+  color: var(--text-secondary);
+  font-size: round(nearest, calc(12px * var(--text-scale, 1)), 1px);
+}
