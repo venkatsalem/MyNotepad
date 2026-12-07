@@ -1,39 +1,39 @@
 :root {
-  --bg-root: #1e1f22;
-  --bg-panel: #25272b;
-  --bg-elevated: #2d3036;
-  --bg-hover: #35383f;
-  --bg-tab-active: #1e1f22;
-  --bg-tab-inactive: #27292e;
-  --border: #34373e;
-  --border-strong: #454954;
-  --text-primary: #e6e8ec;
-  --text-secondary: #9aa0aa;
-  --text-muted: #6e747e;
-  --accent: #3574f0;
-  --accent-hover: #4683f5;
-  --dirty-dot: #d19a66;
-  --danger: #e06c75;
+  --bg-root: #0d1117;
+  --bg-panel: #141923;
+  --bg-elevated: #1b2230;
+  --bg-hover: rgba(148, 163, 184, 0.11);
+  --bg-tab-active: #0d1117;
+  --bg-tab-inactive: #141923;
+  --border: rgba(148, 163, 184, 0.16);
+  --border-strong: rgba(148, 163, 184, 0.28);
+  --text-primary: #e6edf3;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+  --accent: #38bdf8;
+  --accent-hover: #0ea5e9;
+  --dirty-dot: #f59e0b;
+  --danger: #f87171;
   --text-scale: 1;
-  --font-ui: 'Google Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-ui: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif;
 }
 
 :root[data-theme='light'] {
   --bg-root: #ffffff;
-  --bg-panel: #f4f5f7;
-  --bg-elevated: #e9ecf0;
-  --bg-hover: #e2e5ea;
+  --bg-panel: #f3f5f8;
+  --bg-elevated: #f8fafc;
+  --bg-hover: rgba(15, 23, 42, 0.06);
   --bg-tab-active: #ffffff;
-  --bg-tab-inactive: #eceef2;
-  --border: #d8dce2;
-  --border-strong: #bfc5ce;
-  --text-primary: #1f2328;
-  --text-secondary: #59636e;
-  --text-muted: #8b949e;
-  --accent: #0969da;
-  --accent-hover: #0550ae;
-  --dirty-dot: #bf8700;
-  --danger: #cf222e;
+  --bg-tab-inactive: #f3f5f8;
+  --border: rgba(15, 23, 42, 0.12);
+  --border-strong: rgba(15, 23, 42, 0.22);
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --accent: #0284c7;
+  --accent-hover: #0369a1;
+  --dirty-dot: #d97706;
+  --danger: #dc2626;
 }
 
 * {
@@ -231,20 +231,25 @@ body,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 4px;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
   border: none;
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
   padding: 0;
   flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.tab-item.active .tab-close-btn {
+  color: var(--text-primary);
 }
 
 .tab-close-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+  background: rgba(248, 113, 113, 0.22);
+  color: var(--danger);
 }
 
 .dirty-dot {

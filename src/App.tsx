@@ -1781,7 +1781,7 @@ export const App: React.FC = () => {
                     requestCloseTab(tab);
                   }}
                 >
-                  <X size={12} />
+                  <X size={14} strokeWidth={2.5} />
                 </button>
               </div>
             );
@@ -1943,7 +1943,23 @@ export const App: React.FC = () => {
             path={activeTab.id}
             defaultValue={activeTab.content}
             language={activeTab.language}
-            theme={resolvedTheme === 'dark' ? 'vs-dark' : 'vs'}
+            theme={resolvedTheme === 'dark' ? 'mynotepad-dark' : 'vs'}
+            beforeMount={(m) => {
+              m.editor.defineTheme('mynotepad-dark', {
+                base: 'vs-dark',
+                inherit: true,
+                rules: [],
+                colors: {
+                  'editor.background': '#0d1117',
+                  'editor.foreground': '#e6edf3',
+                  'editorLineNumber.foreground': '#64748b',
+                  'editorLineNumber.activeForeground': '#e6edf3',
+                  'editor.lineHighlightBackground': '#141923',
+                  'editor.selectionBackground': '#0ea5e940',
+                  'editorCursor.foreground': '#38bdf8'
+                }
+              });
+            }}
             options={{
               fontFamily: resolvedFontFamily,
               fontSize: effectiveEditorFontSize,

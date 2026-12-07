@@ -1,0 +1,39 @@
+[package]
+name = "mynotepad"
+version = "1.1.0"
+description = "Minimalist Notepad++-inspired multi-tab code and text editor built with Tauri, React, Rust, and Monaco"
+authors = ["Venkat Sadasivam"]
+license = "MIT"
+edition = "2021"
+
+[lib]
+name = "mynotepad_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+notify = "7"
+encoding_rs = "0.8"
+aes-gcm = "0.10"
+scrypt = "0.11"
+rand = "0.8"
+base64 = "0.22"
+zeroize = { version = "1", features = ["derive"] }
+arboard = "3"
+url = "2"
+unicode-normalization = "0.1"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

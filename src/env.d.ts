@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-import type { MyNotepadApi } from '../electron/preload';
+import type { MyNotepadApi } from "../shared/api";
 
 declare global {
   interface Window {

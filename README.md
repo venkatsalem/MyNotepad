@@ -1,6 +1,6 @@
 # MyNotepad
 
-A minimalist, Notepad++-inspired multi-tab text and code editor built with **Electron**, **React**, **TypeScript**, and **Monaco Editor**.
+A minimalist, Notepad++-inspired multi-tab text and code editor built with **Tauri v2**, **Rust**, **React**, **TypeScript**, and **Monaco Editor**.
 
 ## Features
 
@@ -52,49 +52,51 @@ The vault is stored in one file, `vault.mnvault`, in MyNotepad's app-data folder
 
 ### Prerequisites
 - [Node.js](https://nodejs.org/) (v20+ recommended)
+- [Rust](https://rustup.rs/) (`rustup` / `cargo` stable)
+  - **Windows:** Microsoft Visual Studio C++ Build Tools (Desktop development with C++) & WebView2 Runtime
+  - **macOS:** Xcode Command Line Tools (`xcode-select --install`)
 
 ### Install & Run in Development
 
 ```bash
 npm install
-npm run dev
+npm run tauri dev
 ```
 
-### Build & Run Production App
+### Build Production Bundle
 
 ```bash
-npm start
+npm run tauri build
 ```
 
-### Package App (Windows & macOS)
+Builds the native release executable and platform installer/app bundle under `src-tauri/target/release/` (`mynotepad.exe` / `.msi` / `.exe` on Windows, `MyNotepad.app` / `.dmg` on macOS).
+
+On macOS, build on a Mac. The `.app` bundle is unsigned by default, so the first launch may require right-click → **Open**.
+
+### Desktop Shortcuts & Clean Build (Windows & macOS)
 
 ```bash
-npm run package
+npm run shortcut                   # Desktop + Start Menu (Windows) or /Applications + Desktop alias (macOS)
+npm run shortcut -- --build        # Force rebuild before creating/updating shortcuts
+npm run shortcut -- --desktop      # Desktop shortcut/alias only
+npm run shortcut -- --startmenu    # Start Menu shortcut only (Windows)
+npm run shortcut -- --applications # Install into /Applications only (macOS)
 ```
 
-Packages for your current OS and CPU architecture into `release/` (e.g. `release/MyNotepad-win32-x64/MyNotepad.exe` on Windows or `release/MyNotepad-darwin-arm64/MyNotepad.app` on Apple Silicon macOS). You can also run `npm run package:mac` or `npm run package:win`.
-
-On macOS, build on a Mac. The app icon (`app.icns`) is generated from `app.png` automatically. The app is unsigned by default, so the first launch needs right-click → **Open**; to sign and notarize, set `MACOS_SIGN_IDENTITY` (and `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` for notarization) before packaging.
-
-### Create Desktop & Start Menu Shortcuts (Windows)
+Clean build artifacts:
 
 ```bash
-npm run shortcut
+npm run clean                      # Remove dist and Rust build artifacts (src-tauri/target)
+npm run clean -- --keep-rust       # Remove dist/ bundles while keeping Rust target cache
 ```
-
-Supports optional flags: `--desktop`, `--startmenu`, and `--build`.
 
 ### Windows Explorer Context Menu
 
 Run [register.bat](register.bat) (or import [context-menu-install.reg](context-menu-install.reg)) to add **Edit with mynotepad** on files and **Open mynotepad here** on folder backgrounds. Run [unregister.bat](unregister.bat) (or import [context-menu-uninstall.reg](context-menu-uninstall.reg)) to remove them.
 
-### GPU Acceleration (off by default)
-
-MyNotepad turns off GPU acceleration to save memory: about 190 MB total instead of about 280 MB, measured on Windows. If scrolling large files feels sluggish on a high-resolution display, turn it back on by launching with `--enable-gpu` or setting the environment variable `MYNOTEPAD_ENABLE_GPU=1`.
-
 ## Tech Stack
 
-- **Shell:** Electron
+- **Shell & Backend:** Tauri v2, Rust (`notify`, `encoding_rs`, `aes-gcm`, `scrypt`, `arboard`)
 - **UI:** React, TypeScript, Vite, Lucide Icons
 - **Editor Engine:** Monaco Editor (`@monaco-editor/react`, `monaco-editor`)
 

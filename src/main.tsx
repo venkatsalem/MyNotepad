@@ -17,6 +17,7 @@ import '@fontsource/jetbrains-mono/latin-700-italic.css';
 import './monacoSetup';
 import './styles.css';
 import { App } from './App';
+import { createTauriNotepadApi } from './lib/tauriNotepadApi';
 
 async function preloadFonts(): Promise<void> {
   if (!('fonts' in document)) return;
@@ -36,10 +37,17 @@ async function preloadFonts(): Promise<void> {
   ]);
 }
 
-void preloadFonts().finally(() => {
+async function bootstrap(): Promise<void> {
+  const [api] = await Promise.all([
+    createTauriNotepadApi(),
+    preloadFonts().catch(() => {}),
+  ]);
+  window.myNotepad = api;
   ReactDOM.createRoot(document.getElementById('root')!).render(
     <React.StrictMode>
       <App />
     </React.StrictMode>
   );
-});
+}
+
+void bootstrap();
