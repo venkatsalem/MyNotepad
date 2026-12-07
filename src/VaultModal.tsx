@@ -218,7 +218,7 @@ export const VaultModal: React.FC<VaultModalProps> = ({ onClose }) => {
   };
 
   const submitCreate = async () => {
-    if (pw1.length < 8) return setError('Use at least 8 characters.');
+    if (pw1.length < 6) return setError('Use at least 6 characters.');
     if (pw1 !== pw2) return setError('The two passwords do not match.');
     const r = await run(() => vault.create(pw1));
     if (r) {
@@ -238,7 +238,7 @@ export const VaultModal: React.FC<VaultModalProps> = ({ onClose }) => {
   };
 
   const submitChangeMaster = async () => {
-    if (pw1.length < 8) return setError('Use at least 8 characters.');
+    if (pw1.length < 6) return setError('Use at least 6 characters.');
     if (pw1 !== pw2) return setError('The two new passwords do not match.');
     const r = await run(() => vault.changeMaster(pwCurrent, pw1));
     if (r) {

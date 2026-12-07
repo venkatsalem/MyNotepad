@@ -25,7 +25,7 @@ const KEY_LEN = 32;
 const DEFAULT_KDF = { name: 'scrypt' as const, N: 1 << 17, r: 8, p: 1 };
 const AUTO_LOCK_MINUTES = 5;
 const CLIPBOARD_CLEAR_MS = 30_000;
-const MIN_MASTER_LENGTH = 8;
+const MIN_MASTER_LENGTH = 6;
 
 interface KdfParams {
   name: 'scrypt';
