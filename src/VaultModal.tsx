@@ -8,7 +8,6 @@ import {
   Plus,
   Search,
   ShieldCheck,
-  Shuffle,
   Trash2,
   X
 } from 'lucide-react';
@@ -23,21 +22,6 @@ const LOCK_REASON: Record<string, string> = {
 };
 
 const EMPTY: VaultEntryInput = { title: '', password: '', notes: '' };
-
-function generatePassword(length = 20): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+?';
-  // Rejection sampling keeps every character equally likely.
-  const limit = 256 - (256 % chars.length);
-  let out = '';
-  const buf = new Uint8Array(64);
-  while (out.length < length) {
-    crypto.getRandomValues(buf);
-    for (const b of buf) {
-      if (b < limit && out.length < length) out += chars[b % chars.length];
-    }
-  }
-  return out;
-}
 
 interface VaultModalProps {
   onClose: () => void;
@@ -495,17 +479,6 @@ export const VaultModal: React.FC<VaultModalProps> = ({ onClose }) => {
                         onClick={copyPassword}
                       >
                         <Copy size={14} />
-                      </button>
-                      <button
-                        type="button"
-                        className="tool-btn"
-                        title="Generate a random password"
-                        onClick={() => {
-                          setForm({ ...form, password: generatePassword() });
-                          setShowPassword(true);
-                        }}
-                      >
-                        <Shuffle size={14} />
                       </button>
                     </div>
                     {copied && <span className="vault-hint">Copied. The clipboard clears in 30 seconds.</span>}
