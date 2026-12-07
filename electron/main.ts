@@ -1201,6 +1201,17 @@ if (!gotSingleInstanceLock) {
   });
 }
 
+// GPU acceleration is off by default to save RAM: the GPU process drops from
+// ~113 MB to ~25 MB (measured on Windows), and a text editor gains little from
+// GPU drawing. Opt back in with `--enable-gpu` or MYNOTEPAD_ENABLE_GPU=1 if
+// scrolling large files feels sluggish on a high-resolution display.
+// Must run before the app is ready.
+const gpuEnabled =
+  process.argv.includes('--enable-gpu') || process.env.MYNOTEPAD_ENABLE_GPU === '1';
+if (!gpuEnabled) {
+  app.disableHardwareAcceleration();
+}
+
 // macOS Finder "Open With" / Dock drag-and-drop
 app.on('open-file', (event, filePath) => {
   event.preventDefault();

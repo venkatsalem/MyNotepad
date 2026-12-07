@@ -88,6 +88,10 @@ Supports optional flags: `--desktop`, `--startmenu`, and `--build`.
 
 Run [register.bat](register.bat) (or import [context-menu-install.reg](context-menu-install.reg)) to add **Edit with mynotepad** on files and **Open mynotepad here** on folder backgrounds. Run [unregister.bat](unregister.bat) (or import [context-menu-uninstall.reg](context-menu-uninstall.reg)) to remove them.
 
+### GPU Acceleration (off by default)
+
+MyNotepad turns off GPU acceleration to save memory: about 190 MB total instead of about 280 MB, measured on Windows. If scrolling large files feels sluggish on a high-resolution display, turn it back on by launching with `--enable-gpu` or setting the environment variable `MYNOTEPAD_ENABLE_GPU=1`.
+
 ## Tech Stack
 
 - **Shell:** Electron
