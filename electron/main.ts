@@ -206,6 +206,16 @@ interface WindowState {
   x?: number;
   y?: number;
   isMaximized?: boolean;
+  /** Ctrl+/Ctrl- zoom step, kept across restarts. */
+  zoomStep?: number;
+}
+
+const MIN_ZOOM_STEP = -5;
+const MAX_ZOOM_STEP = 10;
+
+function clampZoomStep(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+  return Math.min(MAX_ZOOM_STEP, Math.max(MIN_ZOOM_STEP, Math.round(value)));
 }
 
 function loadWindowState(): WindowState {
@@ -223,6 +233,7 @@ function loadWindowState(): WindowState {
         ? Math.round(parsed.height)
         : defaults.height;
     const isMaximized = Boolean(parsed.isMaximized);
+    const zoomStep = clampZoomStep(parsed.zoomStep);
     if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
       // Only restore the position if it is still on a connected display
       // (e.g. not after undocking a laptop from an external monitor).
@@ -238,10 +249,10 @@ function loadWindowState(): WindowState {
         );
       });
       if (visible) {
-        return { width, height, x: Math.round(x), y: Math.round(y), isMaximized };
+        return { width, height, x: Math.round(x), y: Math.round(y), isMaximized, zoomStep };
       }
     }
-    return { width, height, isMaximized };
+    return { width, height, isMaximized, zoomStep };
   } catch {
     return defaults;
   }
@@ -1042,8 +1053,8 @@ function openFilePathsInApp(filePaths: string[]): void {
 }
 
 function createWindow(): void {
-  userZoomStep = 0;
   const state = loadWindowState();
+  userZoomStep = state.zoomStep ?? 0;
   const isMac = process.platform === 'darwin';
   const iconPath =
     process.platform === 'win32'
@@ -1065,7 +1076,7 @@ function createWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      zoomFactor: getEffectiveZoomFactor(0)
+      zoomFactor: getEffectiveZoomFactor(userZoomStep)
     }
   });
 
@@ -1081,14 +1092,18 @@ function createWindow(): void {
 
   // Handle Ctrl/Cmd+0, Ctrl/Cmd+=, Ctrl/Cmd+- relative to the compensated
   // base zoom so user zooming works consistently and Ctrl+0 doesn't revert to 1.0.
+  const applyZoomStep = (step: number) => {
+    userZoomStep = clampZoomStep(step);
+    win.webContents.setZoomFactor(getEffectiveZoomFactor(userZoomStep));
+    persistBounds();
+  };
   win.webContents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown' || !(input.control || input.meta) || input.alt) {
       return;
     }
     if (!input.shift && (input.key === '0' || input.code === 'Numpad0')) {
       event.preventDefault();
-      userZoomStep = 0;
-      win.webContents.setZoomFactor(getEffectiveZoomFactor(0));
+      applyZoomStep(0);
     } else if (
       input.key === '=' ||
       input.key === '+' ||
@@ -1096,16 +1111,14 @@ function createWindow(): void {
       input.code === 'NumpadAdd'
     ) {
       event.preventDefault();
-      userZoomStep = Math.min(10, userZoomStep + 1);
-      win.webContents.setZoomFactor(getEffectiveZoomFactor(userZoomStep));
+      applyZoomStep(userZoomStep + 1);
     } else if (
       input.key === '-' ||
       input.code === 'Minus' ||
       input.code === 'NumpadSubtract'
     ) {
       event.preventDefault();
-      userZoomStep = Math.max(-5, userZoomStep - 1);
-      win.webContents.setZoomFactor(getEffectiveZoomFactor(userZoomStep));
+      applyZoomStep(userZoomStep - 1);
     }
   });
 
@@ -1126,7 +1139,7 @@ function createWindow(): void {
   }
 
   let saveTimer: NodeJS.Timeout | null = null;
-  const persistBounds = () => {
+  function persistBounds(): void {
     if (win.isDestroyed() || win.isMinimized()) return;
     const isMaximized = win.isMaximized();
     const bounds = isMaximized ? win.getNormalBounds() : win.getBounds();
@@ -1135,9 +1148,10 @@ function createWindow(): void {
       height: bounds.height,
       x: bounds.x,
       y: bounds.y,
-      isMaximized
+      isMaximized,
+      zoomStep: userZoomStep
     });
-  };
+  }
   const schedulePersist = () => {
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(persistBounds, 250);
