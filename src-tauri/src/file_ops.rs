@@ -13,8 +13,8 @@ use tauri::{AppHandle, Emitter, Manager, State, Theme, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::text_codec::{
-    decode_bytes, detect_eol, detect_language, encode_text, sniff_binary, write_file_atomic_fast,
-    write_text_file,
+    decode_bytes, detect_eol, detect_language, encode_text_cow, sniff_binary,
+    write_file_atomic_fast, write_text_file,
 };
 use crate::types::{
     EditorTab, FileDetailsPayload, FileEncoding, FileStatInfo, LineEnding, LoadedFilePayload,
@@ -649,17 +649,18 @@ pub async fn write_file(
     encoding: Option<FileEncoding>,
 ) -> Result<SaveFileResult, String> {
     let enc = encoding.unwrap_or(FileEncoding::Utf8);
-    let pb = PathBuf::from(&file_path);
-    let key = normalize_watch_key(&pb);
-    if let Ok(mut guard) = state.self_write_until.lock() {
-        guard.insert(
-            key,
-            Instant::now() + Duration::from_millis(SELF_WRITE_IGNORE_MS),
-        );
-    }
+    let self_write_until = Arc::clone(&state.self_write_until);
 
     tauri::async_runtime::spawn_blocking(move || {
-        let encoded = encode_text(&content, eol, enc);
+        let pb = PathBuf::from(&file_path);
+        let key = normalize_watch_key(&pb);
+        let now = Instant::now();
+        if let Ok(mut guard) = self_write_until.lock() {
+            guard.retain(|_, until| *until > now);
+            guard.insert(key, now + Duration::from_millis(SELF_WRITE_IGNORE_MS));
+        }
+
+        let encoded = encode_text_cow(&content, eol, enc);
         write_text_file(&pb, &encoded)?;
 
         let canonical = fs::canonicalize(&pb).unwrap_or(pb);

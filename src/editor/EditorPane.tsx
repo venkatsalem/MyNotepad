@@ -6,7 +6,7 @@ import {
   useState
 } from 'react';
 import type * as monaco from 'monaco-editor';
-import { monaco as M } from './monacoEnv';
+import { monaco as M, scheduleRemeasureFonts } from './monacoEnv';
 import { publishEditorStatus, resetEditorStatus } from './editorStatus';
 
 export interface EditorPaneHandle {
@@ -102,7 +102,7 @@ export const EditorPane = forwardRef<EditorPaneHandle, EditorPaneProps>(
       const sel = ed.getSelection();
       const selected =
         sel && !sel.isEmpty()
-          ? model.getOffsetAt(sel.getPosition()) - model.getOffsetAt(sel.getStartPosition())
+          ? model.getOffsetAt(sel.getEndPosition()) - model.getOffsetAt(sel.getStartPosition())
           : 0;
       publishEditorStatus({
         line: pos?.lineNumber ?? 1,
@@ -201,7 +201,7 @@ export const EditorPane = forwardRef<EditorPaneHandle, EditorPaneProps>(
       const resizeObserver = new ResizeObserver(() => editor.layout());
       resizeObserver.observe(host);
 
-      window.requestAnimationFrame(() => M.editor.remeasureFonts());
+      scheduleRemeasureFonts();
       callbacksRef.current.onReady();
       publishNow();
 
@@ -294,8 +294,13 @@ export const EditorPane = forwardRef<EditorPaneHandle, EditorPaneProps>(
       M.editor.setTheme(props.theme);
     }, [ready, props.theme]);
 
-    // User settings changes.
+    // User settings changes (skip initial mount: M.editor.create already got options).
+    const optionsMountedRef = useRef(false);
     useEffect(() => {
+      if (!optionsMountedRef.current) {
+        optionsMountedRef.current = true;
+        return;
+      }
       applyOptions();
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [props.options]);
@@ -334,6 +339,7 @@ export const EditorPane = forwardRef<EditorPaneHandle, EditorPaneProps>(
         disposeModel: (tabId) => {
           const model = modelsRef.current.get(tabId);
           viewStatesRef.current.delete(tabId);
+          largeOverrideRef.current.delete(tabId);
           if (!model) return;
           const editor = editorRef.current;
           if (editor && editor.getModel() === model) {
@@ -348,7 +354,7 @@ export const EditorPane = forwardRef<EditorPaneHandle, EditorPaneProps>(
           modelsRef.current.delete(tabId);
           model.dispose();
         },
-        remeasureFonts: () => M.editor.remeasureFonts()
+        remeasureFonts: () => scheduleRemeasureFonts()
       }),
       []
     );

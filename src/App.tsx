@@ -3,6 +3,7 @@ import React, {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState
@@ -152,13 +153,10 @@ let bootDataPromise:
 
 function loadBootData() {
   if (!bootDataPromise) {
-    bootDataPromise = (async () => {
-      const initialFiles = await window.myNotepad
-        .getInitialFiles()
-        .catch(() => [] as LoadedFilePayload[]);
-      const session = await window.myNotepad.loadSession().catch(() => null);
-      return { initialFiles, session };
-    })();
+    bootDataPromise = Promise.all([
+      window.myNotepad.getInitialFiles().catch(() => [] as LoadedFilePayload[]),
+      window.myNotepad.loadSession().catch(() => null)
+    ]).then(([initialFiles, session]) => ({ initialFiles, session }));
   }
   return bootDataPromise;
 }
@@ -353,6 +351,7 @@ export const App: React.FC = () => {
     y: number;
     tab: TabState;
   } | null>(null);
+  const tabMenuRef = useRef<HTMLDivElement | null>(null);
   const [closePromptTab, setClosePromptTab] = useState<TabState | null>(null);
   const [diskPromptQueue, setDiskPromptQueue] = useState<DiskChangePrompt[]>([]);
   const [showSettings, setShowSettings] = useState(false);
@@ -425,7 +424,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     document.documentElement.setAttribute('data-style', uiStyle);
     localStorage.setItem('mynotepad.uiStyle', uiStyle);
-    requestAnimationFrame(() => paneRef.current?.remeasureFonts());
+    paneRef.current?.remeasureFonts();
   }, [uiStyle]);
 
   useEffect(() => {
@@ -497,7 +496,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     localStorage.setItem('mynotepad.fontFamily', fontFamilyPref);
     const runRemeasure = () => paneRef.current?.remeasureFonts();
-    requestAnimationFrame(runRemeasure);
+    runRemeasure();
     if ('fonts' in document) {
       void document.fonts.ready.then(runRemeasure);
     }
@@ -539,7 +538,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     localStorage.setItem('mynotepad.fontWeight', fontWeightPref);
     const runRemeasure = () => paneRef.current?.remeasureFonts();
-    requestAnimationFrame(runRemeasure);
+    runRemeasure();
     if ('fonts' in document) {
       const primary = resolvedFontFamily.split(',')[0]?.trim() || 'monospace';
       void document.fonts
@@ -798,9 +797,11 @@ export const App: React.FC = () => {
       hydrateInFlightRef.current.add(tabId);
       try {
         let loaded: LoadedFilePayload;
+        let fromDraft = false;
         if (tab.hasDraft) {
           try {
             const draftText = await window.myNotepad.readDraft(tabId);
+            fromDraft = true;
             loaded = {
               filePath: tab.filePath ?? '',
               title: tab.title,
@@ -821,8 +822,9 @@ export const App: React.FC = () => {
 
         pendingTextRef.current.set(tabId, loaded.content);
         // A draft is not the on-disk baseline; the boot pass already recorded
-        // it so external-change detection stays accurate.
-        if (!tab.hasDraft && loaded.filePath) {
+        // it so external-change detection stays accurate. If the draft was
+        // missing and we fell back to disk, treat it as a clean disk load.
+        if (!fromDraft && loaded.filePath) {
           recordDiskSnapshot(tabId, loaded);
         }
         setTabs((prev) =>
@@ -832,6 +834,7 @@ export const App: React.FC = () => {
                   ...t,
                   loaded: true,
                   hasDraft: false,
+                  dirty: fromDraft ? t.dirty : t.filePath ? false : t.dirty,
                   title: loaded.title,
                   language: t.language || loaded.language,
                   eol: loaded.eol,
@@ -1126,18 +1129,23 @@ export const App: React.FC = () => {
 
       if (initialFiles.length > 0) openLoadedFiles(initialFiles);
 
-      // Re-establish the on-disk baseline for dirty tabs so external edits are
-      // detected correctly without holding a second copy of the text.
-      void Promise.all(
-        dirtyBaselines.map(async ({ tabId, filePath }) => {
-          try {
-            const loaded = await window.myNotepad.readFile(filePath);
-            recordDiskSnapshot(tabId, loaded);
-          } catch {
-            // ignore unreadable baseline
-          }
-        })
-      );
+      // Re-establish the on-disk baseline for dirty tabs slightly after initial
+      // paint/hydration so it does not compete with the active tab.
+      if (dirtyBaselines.length > 0) {
+        window.setTimeout(() => {
+          if (cancelled) return;
+          void Promise.all(
+            dirtyBaselines.map(async ({ tabId, filePath }) => {
+              try {
+                const loaded = await window.myNotepad.readFile(filePath);
+                recordDiskSnapshot(tabId, loaded);
+              } catch {
+                // ignore unreadable baseline
+              }
+            })
+          );
+        }, 150);
+      }
     })();
 
     return () => {
@@ -1250,11 +1258,16 @@ export const App: React.FC = () => {
     };
     const onBeforeUnload = () => flush();
     const onBlur = () => flush();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
     window.addEventListener('beforeunload', onBeforeUnload);
     window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [flushDirtyDrafts]);
 
@@ -1627,8 +1640,10 @@ export const App: React.FC = () => {
   const runFindRef = useRef(runFind);
   runFindRef.current = runFind;
 
+  const activeTabLoaded = activeTab?.loaded ?? false;
+
   useEffect(() => {
-    if (!findOpen || !findQuery) {
+    if (!findOpen || !findQuery || !activeTabLoaded) {
       clearFindDecorations();
       matchesRef.current = [];
       setMatchCount(0);
@@ -1657,6 +1672,7 @@ export const App: React.FC = () => {
     wholeWord,
     useRegex,
     activeTabId,
+    activeTabLoaded,
     editorReady,
     findEpoch,
     clearFindDecorations
@@ -1704,8 +1720,7 @@ export const App: React.FC = () => {
       const nextIdx = (base + delta + list.length) % list.length;
       const match = list[nextIdx];
       setCurrentMatchIdx(nextIdx);
-      currentFindDecorationRef.current?.clear();
-      currentFindDecorationRef.current = ed.createDecorationsCollection([
+      const nextDeco = [
         {
           range: match.range,
           options: {
@@ -1716,7 +1731,12 @@ export const App: React.FC = () => {
             }
           }
         }
-      ]);
+      ];
+      if (currentFindDecorationRef.current) {
+        currentFindDecorationRef.current.set(nextDeco);
+      } else {
+        currentFindDecorationRef.current = ed.createDecorationsCollection(nextDeco);
+      }
       ed.setSelection(match.range);
       ed.revealRangeInCenterIfOutsideViewport(match.range);
     },
@@ -1945,6 +1965,26 @@ export const App: React.FC = () => {
       prev.map((t) => (t.id === tabId ? { ...t, language } : t))
     );
   }, []);
+
+  useLayoutEffect(() => {
+    const el = tabMenuRef.current;
+    if (!tabMenu || !el) return;
+    const rect = el.getBoundingClientRect();
+    const pad = 8;
+    const clampedX = Math.max(
+      pad,
+      Math.min(tabMenu.x, window.innerWidth - rect.width - pad)
+    );
+    const clampedY = Math.max(
+      pad,
+      Math.min(tabMenu.y, window.innerHeight - rect.height - pad)
+    );
+    if (clampedX !== tabMenu.x || clampedY !== tabMenu.y) {
+      setTabMenu((prev) =>
+        prev ? { ...prev, x: clampedX, y: clampedY } : null
+      );
+    }
+  }, [tabMenu]);
 
   const detailsMeta = detailsTab
     ? tabs.find((t) => t.id === detailsTab.tabId) ?? null
@@ -2234,8 +2274,8 @@ export const App: React.FC = () => {
                   e.preventDefault();
                   e.stopPropagation();
                   setTabMenu({
-                    x: Math.min(e.clientX, window.innerWidth - 200),
-                    y: Math.min(e.clientY, window.innerHeight - 220),
+                    x: e.clientX,
+                    y: e.clientY,
                     tab
                   });
                 }}
@@ -2326,7 +2366,7 @@ export const App: React.FC = () => {
                   ? 'Invalid'
                   : findQuery
                     ? matchCount > 0
-                      ? `${currentMatchIdx + 1}/${matchCount}`
+                      ? `${currentMatchIdx + 1}/${matchCount >= FIND_LIMIT ? `${FIND_LIMIT}+` : matchCount}`
                       : '0/0'
                     : ''}
               </span>
@@ -2487,6 +2527,7 @@ export const App: React.FC = () => {
       {/* Tab Right-Click Context Menu */}
       {tabMenu && (
         <div
+          ref={tabMenuRef}
           className="context-menu"
           style={{ left: tabMenu.x, top: tabMenu.y }}
           onClick={(e) => e.stopPropagation()}

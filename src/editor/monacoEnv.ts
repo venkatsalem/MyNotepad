@@ -136,12 +136,22 @@ self.MonacoEnvironment = {
   }
 };
 
-// Font faces may arrive after the editor is created (swap font-display). A
-// single listener covers every late `document.fonts` update.
+// Font faces may arrive after the editor is created (swap font-display). Coalesce
+// every remeasure request onto one animation frame so back-to-back setting
+// updates during startup only measure once.
+let remeasureRaf = 0;
+export function scheduleRemeasureFonts(): void {
+  if (typeof window === 'undefined') return;
+  if (remeasureRaf) return;
+  remeasureRaf = window.requestAnimationFrame(() => {
+    remeasureRaf = 0;
+    monaco.editor.remeasureFonts();
+  });
+}
+
 if (typeof document !== 'undefined' && 'fonts' in document) {
-  const remeasure = () => monaco.editor.remeasureFonts();
-  void document.fonts.ready.then(remeasure);
-  document.fonts.addEventListener('loadingdone', remeasure);
+  void document.fonts.ready.then(scheduleRemeasureFonts);
+  document.fonts.addEventListener('loadingdone', scheduleRemeasureFonts);
 }
 
 export { monaco };

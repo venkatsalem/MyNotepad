@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -77,8 +78,8 @@ pub fn sniff_binary(bytes: &[u8], file_path: &Path) -> Result<(), String> {
 }
 
 pub fn detect_eol(text: &str) -> LineEnding {
-    let sample = text.get(..EOL_SAMPLE_BYTES).unwrap_or(text);
-    let bytes = sample.as_bytes();
+    let bytes = text.as_bytes();
+    let bytes = &bytes[..bytes.len().min(EOL_SAMPLE_BYTES)];
     let mut crlf = 0usize;
     let mut lf_only = 0usize;
     let mut i = 0usize;
@@ -107,30 +108,47 @@ pub fn detect_eol(text: &str) -> LineEnding {
 }
 
 pub fn normalize_eol_to_lf(text: &str) -> String {
-    if !text.contains('\r') {
-        return text.to_owned();
-    }
-    // Byte-level copy: \r is ASCII and never part of a multi-byte sequence.
     let bytes = text.as_bytes();
+    let Some(first_cr) = bytes.iter().position(|&b| b == b'\r') else {
+        return text.to_owned();
+    };
+    // Chunk-copy between \r bytes (\r is ASCII and never inside multi-byte UTF-8).
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
+    out.extend_from_slice(&bytes[..first_cr]);
+    let mut i = first_cr;
     while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\r' {
-            out.push(b'\n');
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                i += 2;
-            } else {
-                i += 1;
-            }
+        out.push(b'\n');
+        i += if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            2
         } else {
-            out.push(b);
-            i += 1;
+            1
+        };
+        if let Some(rel) = bytes[i..].iter().position(|&b| b == b'\r') {
+            out.extend_from_slice(&bytes[i..i + rel]);
+            i += rel;
+        } else {
+            out.extend_from_slice(&bytes[i..]);
+            break;
         }
     }
     match String::from_utf8(out) {
         Ok(s) => s,
         Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
+fn push_with_crlf(out: &mut Vec<u8>, text: &str) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(rel) = bytes[i..].iter().position(|&b| b == b'\n') {
+            out.extend_from_slice(&bytes[i..i + rel]);
+            out.extend_from_slice(b"\r\n");
+            i += rel + 1;
+        } else {
+            out.extend_from_slice(&bytes[i..]);
+            break;
+        }
     }
 }
 
@@ -152,34 +170,66 @@ pub fn apply_eol(content: &str, eol: LineEnding) -> String {
     }
 }
 
-pub fn encode_text(content: &str, eol: LineEnding, encoding: FileEncoding) -> Vec<u8> {
-    let text = apply_eol(content, eol);
-    match encoding {
-        FileEncoding::Utf8 => text.into_bytes(),
-        FileEncoding::Utf8bom => {
-            let mut out = Vec::with_capacity(3 + text.len());
+pub fn encode_text_cow(content: &str, eol: LineEnding, encoding: FileEncoding) -> Cow<'_, [u8]> {
+    let clean_lf = !content.contains('\r');
+    match (encoding, eol, clean_lf) {
+        (FileEncoding::Utf8, LineEnding::LF, true) => Cow::Borrowed(content.as_bytes()),
+        (FileEncoding::Utf8, LineEnding::CRLF, true) => {
+            if !content.contains('\n') {
+                return Cow::Borrowed(content.as_bytes());
+            }
+            let mut out = Vec::with_capacity(content.len() + content.len() / 16);
+            push_with_crlf(&mut out, content);
+            Cow::Owned(out)
+        }
+        (FileEncoding::Utf8bom, LineEnding::LF, true) => {
+            let mut out = Vec::with_capacity(3 + content.len());
             out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-            out.extend_from_slice(text.as_bytes());
-            out
+            out.extend_from_slice(content.as_bytes());
+            Cow::Owned(out)
         }
-        FileEncoding::Utf16le => {
-            let mut out = Vec::with_capacity(2 + text.len() * 2);
-            out.extend_from_slice(&[0xFF, 0xFE]);
-            for unit in text.encode_utf16() {
-                out.extend_from_slice(&unit.to_le_bytes());
-            }
-            out
+        (FileEncoding::Utf8bom, LineEnding::CRLF, true) => {
+            let mut out = Vec::with_capacity(3 + content.len() + content.len() / 16);
+            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            push_with_crlf(&mut out, content);
+            Cow::Owned(out)
         }
-        FileEncoding::Utf16be => {
-            let mut out = Vec::with_capacity(2 + text.len() * 2);
-            out.extend_from_slice(&[0xFE, 0xFF]);
-            for unit in text.encode_utf16() {
-                out.extend_from_slice(&unit.to_be_bytes());
-            }
-            out
+        _ => {
+            let text = apply_eol(content, eol);
+            let vec = match encoding {
+                FileEncoding::Utf8 => text.into_bytes(),
+                FileEncoding::Utf8bom => {
+                    let mut out = Vec::with_capacity(3 + text.len());
+                    out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+                    out.extend_from_slice(text.as_bytes());
+                    out
+                }
+                FileEncoding::Utf16le => {
+                    let mut out = Vec::with_capacity(2 + text.len() * 2);
+                    out.extend_from_slice(&[0xFF, 0xFE]);
+                    for unit in text.encode_utf16() {
+                        out.extend_from_slice(&unit.to_le_bytes());
+                    }
+                    out
+                }
+                FileEncoding::Utf16be => {
+                    let mut out = Vec::with_capacity(2 + text.len() * 2);
+                    out.extend_from_slice(&[0xFE, 0xFF]);
+                    for unit in text.encode_utf16() {
+                        out.extend_from_slice(&unit.to_be_bytes());
+                    }
+                    out
+                }
+                FileEncoding::Windows1252 => encode_windows_1252(&text),
+            };
+            Cow::Owned(vec)
         }
-        FileEncoding::Windows1252 => encode_windows_1252(&text),
     }
+}
+
+#[allow(dead_code)]
+pub fn encode_text(content: &str, eol: LineEnding, encoding: FileEncoding) -> Vec<u8> {
+    encode_text_cow(content, eol, encoding).into_owned()
 }
 
 fn encode_windows_1252(text: &str) -> Vec<u8> {
@@ -377,5 +427,43 @@ pub fn detect_language(file_path: &Path) -> &'static str {
         "graphql" | "gql" => "graphql",
         "proto" => "protobuf",
         _ => "plaintext",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_eol_handles_mixed_and_utf8() {
+        assert_eq!(normalize_eol_to_lf(""), "");
+        assert_eq!(normalize_eol_to_lf("plain"), "plain");
+        assert_eq!(normalize_eol_to_lf("\r"), "\n");
+        assert_eq!(normalize_eol_to_lf("\r\n"), "\n");
+        assert_eq!(normalize_eol_to_lf("a\r\nbé🚀\rc\r\n"), "a\nbé🚀\nc\n");
+    }
+
+    #[test]
+    fn detect_eol_ignores_mid_utf8_at_sample_boundary() {
+        let mut s = "line1\n".to_owned();
+        s.push_str(&"a".repeat(EOL_SAMPLE_BYTES - 1 - s.len()));
+        s.push('é'); // spans bytes EOL_SAMPLE_BYTES-1..EOL_SAMPLE_BYTES+1
+        s.push_str(&"x\r\n".repeat(10));
+        // Prefix has LF, later bytes have CRLF; prefix must still win cleanly.
+        assert_eq!(detect_eol(&s), LineEnding::LF);
+    }
+
+    #[test]
+    fn encode_text_cow_borrows_clean_utf8_lf() {
+        let src = "hello\nworld";
+        let out = encode_text_cow(src, LineEnding::LF, FileEncoding::Utf8);
+        assert!(matches!(out, Cow::Borrowed(_)));
+        assert_eq!(out.as_ref(), b"hello\nworld");
+
+        let crlf = encode_text_cow(src, LineEnding::CRLF, FileEncoding::Utf8);
+        assert_eq!(crlf.as_ref(), b"hello\r\nworld");
+
+        let bom = encode_text_cow(src, LineEnding::CRLF, FileEncoding::Utf8bom);
+        assert_eq!(bom.as_ref(), b"\xEF\xBB\xBFhello\r\nworld");
     }
 }
