@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -99,34 +99,128 @@ struct InnerVault {
     unlocked: Option<UnlockedState>,
     clipboard_secret: Option<String>,
     clipboard_gen: u64,
-    idle_gen: u64,
+}
+
+/// One scheduler thread for the auto-lock timer instead of one sleeping thread
+/// per activity touch. The thread is parked on a condvar when idle.
+struct IdleScheduler {
+    deadline: Mutex<Option<Instant>>,
+    cv: Condvar,
+    app: Mutex<Option<AppHandle>>,
+    inner: Arc<Mutex<InnerVault>>,
+}
+
+impl IdleScheduler {
+    fn new(inner: Arc<Mutex<InnerVault>>) -> Arc<Self> {
+        let scheduler = Arc::new(Self {
+            deadline: Mutex::new(None),
+            cv: Condvar::new(),
+            app: Mutex::new(None),
+            inner,
+        });
+        let worker = Arc::clone(&scheduler);
+        thread::spawn(move || idle_loop(worker));
+        scheduler
+    }
+
+    fn signal(&self, app: &AppHandle) {
+        if let Ok(mut guard) = self.app.lock() {
+            if guard.is_none() {
+                *guard = Some(app.clone());
+            }
+        }
+        if let Ok(mut deadline) = self.deadline.lock() {
+            *deadline =
+                Some(Instant::now() + Duration::from_secs(u64::from(AUTO_LOCK_MINUTES) * 60));
+        }
+        self.cv.notify_one();
+    }
+
+    fn clear(&self) {
+        if let Ok(mut deadline) = self.deadline.lock() {
+            *deadline = None;
+        }
+        self.cv.notify_one();
+    }
+}
+
+fn idle_loop(scheduler: Arc<IdleScheduler>) {
+    loop {
+        let mut guard = scheduler.deadline.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match *guard {
+                None => {
+                    guard = scheduler.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                Some(at) => {
+                    let now = Instant::now();
+                    if now >= at {
+                        break;
+                    }
+                    let (next, _) = scheduler
+                        .cv
+                        .wait_timeout(guard, at.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next;
+                }
+            }
+        }
+        *guard = None;
+        drop(guard);
+
+        let should_lock = {
+            let guard = scheduler.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match &guard.unlocked {
+                Some(unlocked) => {
+                    unlocked.last_activity.elapsed()
+                        >= Duration::from_secs(u64::from(AUTO_LOCK_MINUTES) * 60)
+                }
+                None => false,
+            }
+        };
+        if should_lock {
+            let app = scheduler.app.lock().ok().and_then(|guard| guard.clone());
+            if let Some(app) = app {
+                let manager = VaultManager {
+                    inner: Arc::clone(&scheduler.inner),
+                    idle: Arc::clone(&scheduler),
+                };
+                manager.lock_with_reason(&app, "idle");
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct VaultManager {
     inner: Arc<Mutex<InnerVault>>,
+    idle: Arc<IdleScheduler>,
 }
 
 impl VaultManager {
     pub fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(InnerVault {
-                unlocked: None,
-                clipboard_secret: None,
-                clipboard_gen: 0,
-                idle_gen: 0,
-            })),
-        }
+        let inner = Arc::new(Mutex::new(InnerVault {
+            unlocked: None,
+            clipboard_secret: None,
+            clipboard_gen: 0,
+        }));
+        let idle = IdleScheduler::new(Arc::clone(&inner));
+        Self { inner, idle }
+    }
+
+    /// Clone the manager for use inside `spawn_blocking` closures.
+    pub fn handle(&self) -> VaultManager {
+        self.clone()
     }
 
     pub fn lock_with_reason(&self, app: &AppHandle, reason: &str) {
         let was_unlocked = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let had = guard.unlocked.take().is_some();
-            guard.idle_gen = guard.idle_gen.wrapping_add(1);
             clear_copied_secret_locked(&mut guard);
             had
         };
+        self.idle.clear();
         if was_unlocked {
             let _ = app.emit("vault-locked", reason.to_owned());
         }
@@ -343,8 +437,7 @@ fn persist_unlocked(vault_path: &Path, state: &UnlockedState) -> Result<(), Stri
         &state.salt,
         &state.kdf,
     )?;
-    let json =
-        serde_json::to_vec(&sealed).map_err(|_| "Failed to serialize vault.".to_owned())?;
+    let json = serde_json::to_vec(&sealed).map_err(|_| "Failed to serialize vault.".to_owned())?;
     write_file_atomic(vault_path, &json)
 }
 
@@ -381,21 +474,6 @@ fn check_master_length(password: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn schedule_idle_lock(manager: &VaultManager, app: &AppHandle, gen_id: u64) {
-    let manager_clone = manager.clone();
-    let app_clone = app.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_secs(u64::from(AUTO_LOCK_MINUTES) * 60));
-        let should_lock = {
-            let guard = manager_clone.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.unlocked.is_some() && guard.idle_gen == gen_id
-        };
-        if should_lock {
-            manager_clone.lock_with_reason(&app_clone, "idle");
-        }
-    });
-}
-
 fn clear_copied_secret_locked(inner: &mut InnerVault) {
     inner.clipboard_gen = inner.clipboard_gen.wrapping_add(1);
     if let Some(secret) = inner.clipboard_secret.take() {
@@ -425,79 +503,86 @@ pub fn vault_status(app: AppHandle, state: State<'_, VaultManager>) -> VaultStat
 }
 
 #[tauri::command]
-pub fn vault_create(
+pub async fn vault_create(
     app: AppHandle,
     state: State<'_, VaultManager>,
     master_password: String,
-) -> VaultResult {
+) -> Result<VaultResult, String> {
     if let Err(e) = check_master_length(&master_password) {
-        return VaultResult::err(e);
+        return Ok(VaultResult::err(e));
     }
     let path = resolve_vault_path(&app);
     if path.exists() {
-        return VaultResult::err("A vault already exists.");
+        return Ok(VaultResult::err("A vault already exists."));
     }
 
-    let mut salt = vec![0u8; 16];
-    rand::thread_rng().fill_bytes(&mut salt);
-    let kdf = KdfParams::default_scrypt();
-    let key = match derive_key(&master_password, &salt, &kdf) {
-        Ok(k) => k,
-        Err(e) => return VaultResult::err(e),
-    };
+    let manager = state.handle();
+    let password = master_password;
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<UnlockedState, String> {
+        let mut salt = vec![0u8; 16];
+        rand::thread_rng().fill_bytes(&mut salt);
+        let kdf = KdfParams::default_scrypt();
+        let key = derive_key(&password, &salt, &kdf)?;
+        let unlocked = UnlockedState {
+            key,
+            salt,
+            kdf,
+            entries: Vec::new(),
+            last_activity: Instant::now(),
+        };
+        persist_unlocked(&path, &unlocked)?;
+        Ok(unlocked)
+    })
+    .await;
 
-    let unlocked = UnlockedState {
-        key,
-        salt,
-        kdf,
-        entries: Vec::new(),
-        last_activity: Instant::now(),
-    };
-
-    if let Err(_) = persist_unlocked(&path, &unlocked) {
-        return VaultResult::err("The vault operation failed.");
+    match result {
+        Ok(Ok(unlocked)) => {
+            {
+                let mut guard = manager.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.unlocked = Some(unlocked);
+            }
+            manager.idle.signal(&app);
+            Ok(VaultResult::ok(Vec::new()))
+        }
+        Ok(Err(e)) => Ok(VaultResult::err(e)),
+        Err(_) => Ok(VaultResult::err("The vault operation failed.")),
     }
-
-    let gen_id = {
-        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.unlocked = Some(unlocked);
-        guard.idle_gen = guard.idle_gen.wrapping_add(1);
-        guard.idle_gen
-    };
-    schedule_idle_lock(&state, &app, gen_id);
-    VaultResult::ok(Vec::new())
 }
 
 #[tauri::command]
-pub fn vault_unlock(
+pub async fn vault_unlock(
     app: AppHandle,
     state: State<'_, VaultManager>,
     master_password: String,
-) -> VaultResult {
+) -> Result<VaultResult, String> {
     {
         let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.unlocked = None;
     }
+    state.idle.clear();
 
+    let manager = state.handle();
     let path = resolve_vault_path(&app);
-    let file = match read_vault_file(&path) {
-        Ok(f) => f,
-        Err(e) => return VaultResult::err(e),
-    };
-    let unlocked = match open_vault_file(&file, &master_password) {
-        Ok(u) => u,
-        Err(e) => return VaultResult::err(e),
-    };
-    let entries = sorted_entries(&unlocked.entries);
+    let password = master_password;
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<UnlockedState, String> {
+        let file = read_vault_file(&path)?;
+        open_vault_file(&file, &password)
+    })
+    .await;
 
-    let gen_id = {
-        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.unlocked = Some(unlocked);
-        guard.idle_gen = guard.idle_gen.wrapping_add(1);
-        guard.idle_gen
-    };
-    schedule_idle_lock(&state, &app, gen_id);
-    VaultResult::ok(entries)
+    match result {
+        Ok(Ok(unlocked)) => {
+            let entries = sorted_entries(&unlocked.entries);
+            {
+                let mut guard = manager.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.unlocked = Some(unlocked);
+            }
+            manager.idle.signal(&app);
+            Ok(VaultResult::ok(entries))
+        }
+        Ok(Err(e)) => Ok(VaultResult::err(e)),
+        Err(_) => Ok(VaultResult::err("The vault operation failed.")),
+    }
 }
 
 #[tauri::command]
@@ -507,17 +592,15 @@ pub fn vault_lock(app: AppHandle, state: State<'_, VaultManager>) {
 
 #[tauri::command]
 pub fn vault_list(app: AppHandle, state: State<'_, VaultManager>) -> VaultResult {
-    let (res, next_gen) = {
+    let res = {
         let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ref mut u) = guard.unlocked else {
             return VaultResult::err("The vault is locked.");
         };
         u.last_activity = Instant::now();
-        let list = sorted_entries(&u.entries);
-        guard.idle_gen = guard.idle_gen.wrapping_add(1);
-        (VaultResult::ok(list), guard.idle_gen)
+        VaultResult::ok(sorted_entries(&u.entries))
     };
-    schedule_idle_lock(&state, &app, next_gen);
+    state.idle.signal(&app);
     res
 }
 
@@ -542,7 +625,7 @@ pub fn vault_add(
         updated_ms: now,
     };
 
-    let (entries, next_gen) = {
+    let entries = {
         let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ref mut u) = guard.unlocked else {
             return VaultResult::err("The vault is locked.");
@@ -553,11 +636,9 @@ pub fn vault_add(
             return VaultResult::err("The vault operation failed.");
         }
         u.last_activity = Instant::now();
-        let sorted = sorted_entries(&u.entries);
-        guard.idle_gen = guard.idle_gen.wrapping_add(1);
-        (sorted, guard.idle_gen)
+        sorted_entries(&u.entries)
     };
-    schedule_idle_lock(&state, &app, next_gen);
+    state.idle.signal(&app);
     VaultResult::ok(entries)
 }
 
@@ -574,7 +655,7 @@ pub fn vault_update(
     };
     let path = resolve_vault_path(&app);
 
-    let (entries, next_gen) = {
+    let entries = {
         let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ref mut u) = guard.unlocked else {
             return VaultResult::err("The vault is locked.");
@@ -593,11 +674,9 @@ pub fn vault_update(
             return VaultResult::err("The vault operation failed.");
         }
         u.last_activity = Instant::now();
-        let sorted = sorted_entries(&u.entries);
-        guard.idle_gen = guard.idle_gen.wrapping_add(1);
-        (sorted, guard.idle_gen)
+        sorted_entries(&u.entries)
     };
-    schedule_idle_lock(&state, &app, next_gen);
+    state.idle.signal(&app);
     VaultResult::ok(entries)
 }
 
@@ -605,7 +684,7 @@ pub fn vault_update(
 pub fn vault_remove(app: AppHandle, state: State<'_, VaultManager>, id: String) -> VaultResult {
     let path = resolve_vault_path(&app);
 
-    let (entries, next_gen) = {
+    let entries = {
         let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ref mut u) = guard.unlocked else {
             return VaultResult::err("The vault is locked.");
@@ -617,64 +696,67 @@ pub fn vault_remove(app: AppHandle, state: State<'_, VaultManager>, id: String) 
             return VaultResult::err("The vault operation failed.");
         }
         u.last_activity = Instant::now();
-        let sorted = sorted_entries(&u.entries);
-        guard.idle_gen = guard.idle_gen.wrapping_add(1);
-        (sorted, guard.idle_gen)
+        sorted_entries(&u.entries)
     };
-    schedule_idle_lock(&state, &app, next_gen);
+    state.idle.signal(&app);
     VaultResult::ok(entries)
 }
 
 #[tauri::command]
-pub fn vault_change_master(
+pub async fn vault_change_master(
     app: AppHandle,
     state: State<'_, VaultManager>,
     current: String,
     next: String,
-) -> VaultResult {
+) -> Result<VaultResult, String> {
     if let Err(e) = check_master_length(&next) {
-        return VaultResult::err(e);
-    }
-    let path = resolve_vault_path(&app);
-    let file = match read_vault_file(&path) {
-        Ok(f) => f,
-        Err(e) => return VaultResult::err(e),
-    };
-    // Re-verify the current password against the file before replacing the key.
-    if let Err(e) = open_vault_file(&file, &current) {
-        return VaultResult::err(e);
+        return Ok(VaultResult::err(e));
     }
 
-    let mut salt = vec![0u8; 16];
-    rand::thread_rng().fill_bytes(&mut salt);
-    let kdf = KdfParams::default_scrypt();
-    let key = match derive_key(&next, &salt, &kdf) {
-        Ok(k) => k,
-        Err(e) => return VaultResult::err(e),
-    };
-
-    let (entries, next_gen) = {
-        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ref u) = guard.unlocked else {
-            return VaultResult::err("The vault is locked.");
+    let existing_entries = {
+        let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref unlocked) = guard.unlocked else {
+            return Ok(VaultResult::err("The vault is locked."));
         };
+        unlocked.entries.clone()
+    };
+
+    let manager = state.handle();
+    let path = resolve_vault_path(&app);
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<UnlockedState, String> {
+        let file = read_vault_file(&path)?;
+        // Re-verify the current password against the file before replacing the key.
+        open_vault_file(&file, &current)?;
+
+        let mut salt = vec![0u8; 16];
+        rand::thread_rng().fill_bytes(&mut salt);
+        let kdf = KdfParams::default_scrypt();
+        let key = derive_key(&next, &salt, &kdf)?;
         let replaced = UnlockedState {
             key,
             salt,
             kdf,
-            entries: u.entries.clone(),
+            entries: existing_entries,
             last_activity: Instant::now(),
         };
-        if persist_unlocked(&path, &replaced).is_err() {
-            return VaultResult::err("The vault operation failed.");
+        persist_unlocked(&path, &replaced)?;
+        Ok(replaced)
+    })
+    .await;
+
+    match result {
+        Ok(Ok(replaced)) => {
+            let entries = sorted_entries(&replaced.entries);
+            {
+                let mut guard = manager.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.unlocked = Some(replaced);
+            }
+            manager.idle.signal(&app);
+            Ok(VaultResult::ok(entries))
         }
-        let sorted = sorted_entries(&replaced.entries);
-        guard.unlocked = Some(replaced);
-        guard.idle_gen = guard.idle_gen.wrapping_add(1);
-        (sorted, guard.idle_gen)
-    };
-    schedule_idle_lock(&state, &app, next_gen);
-    VaultResult::ok(entries)
+        Ok(Err(e)) => Ok(VaultResult::err(e)),
+        Err(_) => Ok(VaultResult::err("The vault operation failed.")),
+    }
 }
 
 #[tauri::command]
@@ -701,16 +783,14 @@ pub fn vault_copy_secret(state: State<'_, VaultManager>, text: String) {
 
 #[tauri::command]
 pub fn vault_touch(app: AppHandle, state: State<'_, VaultManager>) {
-    let next_gen = {
+    {
         let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ref mut u) = guard.unlocked else {
+        let Some(ref mut unlocked) = guard.unlocked else {
             return;
         };
-        u.last_activity = Instant::now();
-        guard.idle_gen = guard.idle_gen.wrapping_add(1);
-        guard.idle_gen
-    };
-    schedule_idle_lock(&state, &app, next_gen);
+        unlocked.last_activity = Instant::now();
+    }
+    state.idle.signal(&app);
 }
 
 #[cfg(test)]

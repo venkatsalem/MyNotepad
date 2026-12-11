@@ -8,6 +8,9 @@ use rand::RngCore;
 use crate::types::{FileEncoding, LineEnding};
 
 const BINARY_SNIFF_BYTES: usize = 8192;
+/// Line endings are decided from a prefix: a 1 MB file with one stray CRLF at
+/// the end should not turn into a full-document scan at open time.
+const EOL_SAMPLE_BYTES: usize = 64 * 1024;
 
 pub struct DecodedText {
     pub content: String,
@@ -15,10 +18,13 @@ pub struct DecodedText {
     pub encoding: FileEncoding,
 }
 
-/// Decode raw file bytes with BOM detection, binary guard, UTF-8 / Windows-1252 fallback,
-/// and line-ending normalization.
-pub fn decode_bytes(bytes: &[u8], file_path: &Path) -> Result<DecodedText, String> {
-    let (raw_text, encoding) = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+/// Decode owned file bytes with BOM detection, binary guard, UTF-8 /
+/// Windows-1252 fallback, and line-ending normalization.
+///
+/// Clean UTF-8/LF files (the common case) are validated in place and handed
+/// back without extra copies.
+pub fn decode_bytes(bytes: Vec<u8>, file_path: &Path) -> Result<DecodedText, String> {
+    let (raw, encoding) = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         let rest = &bytes[3..];
         sniff_binary(rest, file_path)?;
         let (cow, _, _) = encoding_rs::UTF_8.decode(rest);
@@ -32,27 +38,34 @@ pub fn decode_bytes(bytes: &[u8], file_path: &Path) -> Result<DecodedText, Strin
         let (cow, _) = UTF_16BE.decode_without_bom_handling(rest);
         (cow.into_owned(), FileEncoding::Utf16be)
     } else {
-        sniff_binary(bytes, file_path)?;
-        match std::str::from_utf8(bytes) {
-            Ok(s) => (s.to_owned(), FileEncoding::Utf8),
-            Err(_) => {
-                let (cow, _) = WINDOWS_1252.decode_without_bom_handling(bytes);
+        sniff_binary(&bytes, file_path)?;
+        match String::from_utf8(bytes) {
+            Ok(text) => (text, FileEncoding::Utf8),
+            Err(err) => {
+                let raw_bytes = err.into_bytes();
+                let (cow, _) = WINDOWS_1252.decode_without_bom_handling(&raw_bytes);
                 (cow.into_owned(), FileEncoding::Windows1252)
             }
         }
     };
 
-    let eol = detect_eol(&raw_text);
-    let normalized = normalize_eol_to_lf(&raw_text);
+    let eol = detect_eol(&raw);
+    let content = if raw.contains('\r') {
+        normalize_eol_to_lf(&raw)
+    } else {
+        raw
+    };
 
     Ok(DecodedText {
-        content: normalized,
+        content,
         eol,
         encoding,
     })
 }
 
-fn sniff_binary(bytes: &[u8], file_path: &Path) -> Result<(), String> {
+/// Reject obvious binaries from the first chunk of the file before reading it
+/// all, so dropping a huge .exe into the editor cannot stall or OOM the app.
+pub fn sniff_binary(bytes: &[u8], file_path: &Path) -> Result<(), String> {
     let sample = &bytes[..bytes.len().min(BINARY_SNIFF_BYTES)];
     if sample.contains(&0) {
         return Err(format!(
@@ -64,7 +77,8 @@ fn sniff_binary(bytes: &[u8], file_path: &Path) -> Result<(), String> {
 }
 
 pub fn detect_eol(text: &str) -> LineEnding {
-    let bytes = text.as_bytes();
+    let sample = text.get(..EOL_SAMPLE_BYTES).unwrap_or(text);
+    let bytes = sample.as_bytes();
     let mut crlf = 0usize;
     let mut lf_only = 0usize;
     let mut i = 0usize;
@@ -96,26 +110,45 @@ pub fn normalize_eol_to_lf(text: &str) -> String {
     if !text.contains('\r') {
         return text.to_owned();
     }
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
+    // Byte-level copy: \r is ASCII and never part of a multi-byte sequence.
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\r' {
+            out.push(b'\n');
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
             }
-            out.push('\n');
         } else {
-            out.push(ch);
+            out.push(b);
+            i += 1;
         }
     }
-    out
+    match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
 }
 
 pub fn apply_eol(content: &str, eol: LineEnding) -> String {
-    let lf = normalize_eol_to_lf(content);
+    let lf = if content.contains('\r') {
+        normalize_eol_to_lf(content)
+    } else {
+        content.to_owned()
+    };
     match eol {
         LineEnding::LF => lf,
-        LineEnding::CRLF => lf.replace('\n', "\r\n"),
+        LineEnding::CRLF => {
+            if lf.contains('\n') {
+                lf.replace('\n', "\r\n")
+            } else {
+                lf
+            }
+        }
     }
 }
 
@@ -130,19 +163,17 @@ pub fn encode_text(content: &str, eol: LineEnding, encoding: FileEncoding) -> Ve
             out
         }
         FileEncoding::Utf16le => {
-            let utf16: Vec<u16> = text.encode_utf16().collect();
-            let mut out = Vec::with_capacity(2 + utf16.len() * 2);
+            let mut out = Vec::with_capacity(2 + text.len() * 2);
             out.extend_from_slice(&[0xFF, 0xFE]);
-            for unit in utf16 {
+            for unit in text.encode_utf16() {
                 out.extend_from_slice(&unit.to_le_bytes());
             }
             out
         }
         FileEncoding::Utf16be => {
-            let utf16: Vec<u16> = text.encode_utf16().collect();
-            let mut out = Vec::with_capacity(2 + utf16.len() * 2);
+            let mut out = Vec::with_capacity(2 + text.len() * 2);
             out.extend_from_slice(&[0xFE, 0xFF]);
-            for unit in utf16 {
+            for unit in text.encode_utf16() {
                 out.extend_from_slice(&unit.to_be_bytes());
             }
             out
@@ -158,7 +189,8 @@ fn encode_windows_1252(text: &str) -> Vec<u8> {
     let mut buf = [0u8; 4096];
 
     loop {
-        let (res, read, written) = encoder.encode_from_utf8_without_replacement(input, &mut buf, true);
+        let (res, read, written) =
+            encoder.encode_from_utf8_without_replacement(input, &mut buf, true);
         out.extend_from_slice(&buf[..written]);
         input = &input[read..];
         match res {
@@ -193,15 +225,11 @@ pub fn write_text_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Atomically write bytes using a sibling temp file followed by rename.
-pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn temp_sibling(path: &Path) -> std::path::PathBuf {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("Failed to create directory {}: {}", parent.display(), e))?;
-
     let mut suffix = [0u8; 6];
     rand::thread_rng().fill_bytes(&mut suffix);
     let file_name = path
@@ -216,8 +244,20 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         suffix[1],
         suffix[2]
     );
-    let tmp_path = parent.join(tmp_name);
+    parent.join(tmp_name)
+}
 
+/// Atomically write bytes using a sibling temp file followed by rename.
+/// `sync_all` is included, for explicit saves and encrypted vault writes.
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create directory {}: {}", parent.display(), e))?;
+
+    let tmp_path = temp_sibling(path);
     {
         let mut file = OpenOptions::new()
             .write(true)
@@ -226,7 +266,50 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .map_err(|e| format!("Failed to create temp file {}: {}", tmp_path.display(), e))?;
         if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Failed to write temp file {}: {}", tmp_path.display(), e));
+            return Err(format!(
+                "Failed to write temp file {}: {}",
+                tmp_path.display(),
+                e
+            ));
+        }
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to rename {} to {}: {}",
+            tmp_path.display(),
+            path.display(),
+            e
+        ));
+    }
+    Ok(())
+}
+
+/// Atomic rename without the per-write fsync. Used for draft/session files,
+/// which are written on typing debounce and must stay cheap.
+pub fn write_file_atomic_fast(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create directory {}: {}", parent.display(), e))?;
+
+    let tmp_path = temp_sibling(path);
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed to create temp file {}: {}", tmp_path.display(), e))?;
+        if let Err(e) = file.write_all(bytes).and_then(|_| file.flush()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to write temp file {}: {}",
+                tmp_path.display(),
+                e
+            ));
         }
     }
 
@@ -280,8 +363,7 @@ pub fn detect_language(file_path: &Path) -> &'static str {
         "java" => "java",
         "kt" | "kts" => "kotlin",
         "cs" => "csharp",
-        "cpp" | "cc" | "cxx" | "h" | "hpp" => "cpp",
-        "c" => "c",
+        "c" | "cpp" | "cc" | "cxx" | "h" | "hpp" => "cpp",
         "rb" => "ruby",
         "php" => "php",
         "sh" | "bash" | "zsh" => "shell",

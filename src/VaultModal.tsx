@@ -241,23 +241,30 @@ export const VaultModal: React.FC<VaultModalProps> = ({ onClose }) => {
     window.setTimeout(() => setCopied(false), 2000);
   };
 
+  // Keep the latest handlers reachable without re-registering the key listener
+  // on every keystroke in the vault forms.
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  const saveEntryRef = useRef(saveEntry);
+  saveEntryRef.current = saveEntry;
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         if (confirmDelete) setConfirmDelete(false);
-        else close();
+        else closeRef.current();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && screen === 'open' && editing) {
         e.preventDefault();
         e.stopPropagation();
-        void saveEntry();
+        void saveEntryRef.current();
       }
     };
     // Capture phase so Ctrl+S saves the entry instead of the editor tab.
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  });
+  }, [confirmDelete, screen, editing]);
 
   const forgotWarning = (
     <div className="vault-warning">

@@ -4,7 +4,8 @@ import type {
   FileStatInfo,
   LineEnding,
   LoadedFilePayload,
-  SessionStatePayload,
+  SessionLoadPayload,
+  SessionMetaPayload,
   VaultEntryInput,
   VaultResult,
   VaultStatus,
@@ -25,6 +26,7 @@ export interface MyNotepadApi {
   getInitialFiles: () => Promise<LoadedFilePayload[]>;
   openFilesDialog: () => Promise<LoadedFilePayload[]>;
   readFile: (filePath: string) => Promise<LoadedFilePayload>;
+  readDraft: (tabId: string) => Promise<string>;
   statFiles: (filePaths: string[]) => Promise<FileStatInfo[]>;
   setWatchedPaths: (filePaths: string[]) => Promise<void>;
   writeFile: (
@@ -39,9 +41,9 @@ export interface MyNotepadApi {
     eol: LineEnding,
     encoding?: FileEncoding
   ) => Promise<SaveFileResult | null>;
-  loadSession: () => Promise<SessionStatePayload>;
-  saveSession: (payload: SessionStatePayload) => Promise<void>;
-  saveSessionSync: (payload: SessionStatePayload) => void;
+  loadSession: () => Promise<SessionLoadPayload>;
+  saveSessionMeta: (payload: SessionMetaPayload) => Promise<void>;
+  saveDraft: (tabId: string, content: string) => Promise<void>;
   revealInExplorer: (targetPath: string) => Promise<void>;
   getFileDetails: (filePath: string) => Promise<FileDetailsPayload>;
   setThemeSource: (source: "system" | "light" | "dark") => Promise<void>;

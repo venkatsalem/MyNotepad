@@ -1,18 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Copy, FolderOpen, Info, X } from 'lucide-react';
-import type { EditorTab, FileDetailsPayload, FileEncoding } from '../shared/types';
-
-export const ENCODING_LABEL: Record<FileEncoding, string> = {
-  utf8: 'UTF-8',
-  utf8bom: 'UTF-8 with BOM',
-  utf16le: 'UTF-16 LE',
-  utf16be: 'UTF-16 BE',
-  windows1252: 'Windows-1252 (ANSI)'
-};
-
-export function encodingLabel(enc?: FileEncoding): string {
-  return ENCODING_LABEL[enc ?? 'utf8'];
-}
+import type { FileDetailsPayload, TabState } from '../shared/types';
+import { encodingLabel } from './lib/encoding';
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n.toLocaleString()} bytes`;
@@ -30,7 +19,8 @@ const when = (ms?: number): string | undefined =>
   ms ? new Date(ms).toLocaleString() : undefined;
 
 interface FileDetailsModalProps {
-  tab: EditorTab;
+  tab: TabState;
+  text: string;
   revealLabel: string;
   onReveal: (filePath: string) => void;
   onClose: () => void;
@@ -38,6 +28,7 @@ interface FileDetailsModalProps {
 
 export const FileDetailsModal: React.FC<FileDetailsModalProps> = ({
   tab,
+  text,
   revealLabel,
   onReveal,
   onClose
@@ -72,17 +63,34 @@ export const FileDetailsModal: React.FC<FileDetailsModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
+  // Single zero-allocation pass over the text (no split()/match() arrays).
   const stats = useMemo(() => {
-    const text = tab.content;
-    const lines = text === '' ? 1 : text.split(/\r\n|\r|\n/).length;
-    const words = (text.match(/\S+/g) ?? []).length;
+    let lines = 1;
+    let words = 0;
+    let inWord = false;
+    for (let i = 0; i < text.length; i += 1) {
+      const code = text.charCodeAt(i);
+      if (code === 10 || (code === 13 && text.charCodeAt(i + 1) !== 10)) {
+        lines += 1;
+        inWord = false;
+        continue;
+      }
+      const isSpace =
+        code === 32 || code === 9 || code === 10 || code === 13 || code === 11 || code === 12;
+      if (isSpace) {
+        inWord = false;
+      } else if (!inWord) {
+        inWord = true;
+        words += 1;
+      }
+    }
     return { lines, chars: text.length, words };
-  }, [tab.content]);
+  }, [text]);
 
-  const copy = (text: string) => {
-    void navigator.clipboard.writeText(text);
-    setCopied(text);
-    window.setTimeout(() => setCopied((c) => (c === text ? null : c)), 1200);
+  const copy = (value: string) => {
+    void navigator.clipboard.writeText(value);
+    setCopied(value);
+    window.setTimeout(() => setCopied((c) => (c === value ? null : c)), 1200);
   };
 
   const Row = ({ label, value, note }: { label: string; value?: string; note?: string }) => (

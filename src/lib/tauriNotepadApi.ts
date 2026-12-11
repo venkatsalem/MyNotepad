@@ -10,7 +10,8 @@ import type {
   FileStatInfo,
   LineEnding,
   LoadedFilePayload,
-  SessionStatePayload,
+  SessionLoadPayload,
+  SessionMetaPayload,
   VaultEntryInput,
   VaultResult,
   VaultStatus,
@@ -20,6 +21,17 @@ const ZOOM_STORAGE_KEY = 'mynotepad.zoom.v1';
 const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 2.5;
 const ZOOM_STEP = 0.1;
+
+function detectPlatform(): string {
+  if (typeof navigator !== 'undefined') {
+    const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+    const raw = `${nav.userAgentData?.platform ?? ''} ${nav.platform ?? ''} ${nav.userAgent ?? ''}`;
+    if (/mac/i.test(raw)) return 'darwin';
+    if (/win/i.test(raw)) return 'win32';
+    if (/linux/i.test(raw)) return 'linux';
+  }
+  return 'win32';
+}
 
 function clampZoom(value: number): number {
   const rounded = Math.round(value * 100) / 100;
@@ -100,8 +112,8 @@ function installZoomShortcuts(): void {
   );
 }
 
-export async function createTauriNotepadApi(): Promise<MyNotepadApi> {
-  const platform = await invoke<string>('get_platform');
+export function createTauriNotepadApi(): MyNotepadApi {
+  const platform = detectPlatform();
   installZoomShortcuts();
 
   const shellOpenListeners = new Set<(file: LoadedFilePayload) => void>();
@@ -115,14 +127,15 @@ export async function createTauriNotepadApi(): Promise<MyNotepadApi> {
         if (event.payload.type !== 'drop' || event.payload.paths.length === 0) {
           return;
         }
-        for (const p of event.payload.paths) {
-          try {
-            const loaded = await invoke<LoadedFilePayload>('read_file', { filePath: p });
-            for (const cb of shellOpenListeners) {
-              cb(loaded);
-            }
-          } catch {
-            // ignore unreadable/binary drops
+        const loaded = await Promise.all(
+          event.payload.paths.map((p) =>
+            invoke<LoadedFilePayload>('read_file', { filePath: p }).catch(() => null)
+          )
+        );
+        for (const file of loaded) {
+          if (!file) continue;
+          for (const cb of shellOpenListeners) {
+            cb(file);
           }
         }
       })
@@ -146,15 +159,17 @@ export async function createTauriNotepadApi(): Promise<MyNotepadApi> {
       const selected = await open({ multiple: true });
       if (!selected) return [];
       const paths = Array.isArray(selected) ? selected : [selected];
-      const results: LoadedFilePayload[] = [];
-      for (const p of paths) {
-        results.push(await invoke<LoadedFilePayload>('read_file', { filePath: p }));
-      }
-      return results;
+      return Promise.all(
+        paths.map((p) => invoke<LoadedFilePayload>('read_file', { filePath: p }))
+      );
     },
 
     readFile(filePath: string) {
       return invoke<LoadedFilePayload>('read_file', { filePath });
+    },
+
+    readDraft(tabId: string) {
+      return invoke<string>('read_draft', { tabId });
     },
 
     statFiles(filePaths: string[]) {
@@ -196,15 +211,15 @@ export async function createTauriNotepadApi(): Promise<MyNotepadApi> {
     },
 
     loadSession() {
-      return invoke<SessionStatePayload>('load_session');
+      return invoke<SessionLoadPayload>('load_session');
     },
 
-    saveSession(payload: SessionStatePayload) {
-      return invoke<void>('save_session', { payload });
+    saveSessionMeta(payload: SessionMetaPayload) {
+      return invoke<void>('save_session_meta', { payload });
     },
 
-    saveSessionSync(payload: SessionStatePayload) {
-      void invoke<void>('save_session', { payload }).catch(() => {});
+    saveDraft(tabId: string, content: string) {
+      return invoke<void>('save_draft', { tabId, content });
     },
 
     revealInExplorer(targetPath: string) {

@@ -1,33 +1,29 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
+use crossbeam_channel::{unbounded as cb_unbounded, Sender as CbSender, TryRecvError};
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, Theme, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::text_codec::{
-    decode_bytes, detect_eol, detect_language, encode_text, write_file_atomic, write_text_file,
+    decode_bytes, detect_eol, detect_language, encode_text, sniff_binary, write_file_atomic_fast,
+    write_text_file,
 };
 use crate::types::{
     EditorTab, FileDetailsPayload, FileEncoding, FileStatInfo, LineEnding, LoadedFilePayload,
-    SaveFileResult, SessionStatePayload,
+    SaveFileResult, SessionLoadPayload, SessionMetaPayload, SessionStatePayload, SessionTabMeta,
 };
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const SELF_WRITE_IGNORE_MS: u64 = 1200;
 const WATCH_DEBOUNCE_MS: u64 = 250;
+const INITIAL_SNIFF_BYTES: usize = 8192;
 
 const KNOWN_GOOGLE_EDITOR_FONT_NAMES: &[&str] = &[
     "Anonymous Pro",
@@ -95,10 +91,19 @@ struct PersistedSessionRecord {
     tabs: Vec<PersistedTabRecord>,
 }
 
+fn content_hash(text: &str) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 struct SessionTracker {
     owned_drafts: HashSet<String>,
     protected_drafts: HashSet<String>,
-    last_draft_content: HashMap<String, String>,
+    /// Fingerprint instead of a full second copy of each draft's text.
+    last_draft_hash: HashMap<String, u64>,
 }
 
 impl SessionTracker {
@@ -106,7 +111,7 @@ impl SessionTracker {
         Self {
             owned_drafts: HashSet::new(),
             protected_drafts: HashSet::new(),
-            last_draft_content: HashMap::new(),
+            last_draft_hash: HashMap::new(),
         }
     }
 }
@@ -120,9 +125,9 @@ pub struct AppFileState {
     pub pending_initial_paths: Mutex<Vec<PathBuf>>,
     pub renderer_ready: Mutex<bool>,
     pub self_write_until: Arc<Mutex<HashMap<String, Instant>>>,
-    session_tracker: Mutex<SessionTracker>,
-    cached_google_fonts: Mutex<Option<Vec<String>>>,
-    watch_tx: Mutex<Option<Sender<WatchControl>>>,
+    session_tracker: Arc<Mutex<SessionTracker>>,
+    cached_google_fonts: Arc<Mutex<Option<Vec<String>>>>,
+    watch_tx: Mutex<Option<CbSender<WatchControl>>>,
 }
 
 impl AppFileState {
@@ -131,8 +136,8 @@ impl AppFileState {
             pending_initial_paths: Mutex::new(initial_paths),
             renderer_ready: Mutex::new(false),
             self_write_until: Arc::new(Mutex::new(HashMap::new())),
-            session_tracker: Mutex::new(SessionTracker::new()),
-            cached_google_fonts: Mutex::new(None),
+            session_tracker: Arc::new(Mutex::new(SessionTracker::new())),
+            cached_google_fonts: Arc::new(Mutex::new(None)),
             watch_tx: Mutex::new(None),
         }
     }
@@ -143,6 +148,14 @@ impl AppFileState {
                 let _ = tx.send(WatchControl::Shutdown);
             }
         }
+    }
+
+    fn session_tracker(&self) -> Arc<Mutex<SessionTracker>> {
+        Arc::clone(&self.session_tracker)
+    }
+
+    fn google_fonts_cache(&self) -> Arc<Mutex<Option<Vec<String>>>> {
+        Arc::clone(&self.cached_google_fonts)
     }
 }
 
@@ -183,13 +196,40 @@ fn file_title(path: &Path) -> String {
         .to_owned()
 }
 
+/// Read a text file: sniff the first chunk for binary content before pulling
+/// the rest into memory, and pre-size the buffer from the file metadata.
+fn read_initial_bytes(path: &Path) -> Result<(Vec<u8>, Option<fs::Metadata>), String> {
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    let meta = file.metadata().ok();
+    let capacity = meta
+        .as_ref()
+        .map(|m| (m.len() as usize).min(8 * 1024 * 1024))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    let mut prefix = [0u8; INITIAL_SNIFF_BYTES];
+    let read = file
+        .read(&mut prefix)
+        .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    let prefix = &prefix[..read];
+    let has_bom = prefix.starts_with(&[0xEF, 0xBB, 0xBF])
+        || prefix.starts_with(&[0xFF, 0xFE])
+        || prefix.starts_with(&[0xFE, 0xFF]);
+    if !has_bom {
+        sniff_binary(prefix, path)?;
+    }
+    bytes.extend_from_slice(prefix);
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    Ok((bytes, meta))
+}
+
 pub fn load_file_from_disk(path: &Path) -> Result<LoadedFilePayload, String> {
-    let display_path = strip_windows_verbatim(&fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+    let display_path =
+        strip_windows_verbatim(&fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
     let canonical = PathBuf::from(&display_path);
-    let bytes =
-        fs::read(&canonical).map_err(|e| format!("Failed to read {}: {}", canonical.display(), e))?;
-    let decoded = decode_bytes(&bytes, &canonical)?;
-    let meta = fs::metadata(&canonical).ok();
+    let (bytes, meta) = read_initial_bytes(&canonical)?;
+    let decoded = decode_bytes(bytes, &canonical)?;
 
     Ok(LoadedFilePayload {
         file_path: display_path,
@@ -331,7 +371,62 @@ fn load_legacy_session_txt() -> Option<SessionStatePayload> {
     })
 }
 
-fn ensure_watcher_thread(app: &AppHandle, state: &AppFileState) -> Result<Sender<WatchControl>, String> {
+/* -------------------------------------------------------------------------- */
+/* File watcher                                                               */
+/* -------------------------------------------------------------------------- */
+
+fn watch_file_name(name: &std::ffi::OsStr) -> String {
+    let s = name.to_string_lossy();
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s.into_owned()
+    }
+}
+
+fn apply_watch_update(
+    paths: Vec<String>,
+    watcher: &mut Option<RecommendedWatcher>,
+    watched_dirs: &mut HashSet<PathBuf>,
+    watched_files: &mut HashMap<String, String>,
+    watched_by_dir: &mut HashMap<PathBuf, HashSet<String>>,
+) {
+    watched_files.clear();
+    watched_by_dir.clear();
+    let mut desired_dirs: HashSet<PathBuf> = HashSet::new();
+
+    for p in paths {
+        let pb = PathBuf::from(&p);
+        let key = normalize_watch_key(&pb);
+        watched_files.insert(key, p);
+        if let Some(parent) = pb.parent() {
+            if !parent.as_os_str().is_empty() && parent.exists() {
+                desired_dirs.insert(parent.to_path_buf());
+                if let Some(name) = pb.file_name() {
+                    watched_by_dir
+                        .entry(parent.to_path_buf())
+                        .or_default()
+                        .insert(watch_file_name(name));
+                }
+            }
+        }
+    }
+
+    if let Some(w) = watcher.as_mut() {
+        for old_dir in watched_dirs.difference(&desired_dirs) {
+            let _ = w.unwatch(old_dir);
+        }
+        for new_dir in desired_dirs.difference(watched_dirs) {
+            let _ = w.watch(new_dir, RecursiveMode::NonRecursive);
+        }
+    }
+    *watched_dirs = desired_dirs;
+}
+
+fn ensure_watcher_thread(
+    app: &AppHandle,
+    state: &AppFileState,
+) -> Result<CbSender<WatchControl>, String> {
     let mut guard = state
         .watch_tx
         .lock()
@@ -340,81 +435,109 @@ fn ensure_watcher_thread(app: &AppHandle, state: &AppFileState) -> Result<Sender
         return Ok(tx.clone());
     }
 
-    let (ctrl_tx, ctrl_rx) = mpsc::channel::<WatchControl>();
+    let (ctrl_tx, ctrl_rx) = cb_unbounded::<WatchControl>();
     let app_handle = app.clone();
     let self_write_until = Arc::clone(&state.self_write_until);
 
     thread::spawn(move || {
-        let (fs_tx, fs_rx) = mpsc::channel::<notify::Result<Event>>();
-        let mut watcher: Option<RecommendedWatcher> =
-            notify::RecommendedWatcher::new(fs_tx, Config::default()).ok();
+        let (fs_tx, fs_rx) = cb_unbounded::<notify::Result<Event>>();
+        let mut watcher: Option<RecommendedWatcher> = notify::RecommendedWatcher::new(
+            move |res| {
+                let _ = fs_tx.send(res);
+            },
+            Config::default(),
+        )
+        .ok();
 
         let mut watched_dirs: HashSet<PathBuf> = HashSet::new();
         // normalized file key -> original filePath string requested by frontend
         let mut watched_files: HashMap<String, String> = HashMap::new();
+        // raw watch directory -> file names that are actually open
+        let mut watched_by_dir: HashMap<PathBuf, HashSet<String>> = HashMap::new();
         let mut pending_paths: HashSet<String> = HashSet::new();
         let mut last_event_at: Option<Instant> = None;
 
         loop {
-            while let Ok(msg) = ctrl_rx.try_recv() {
-                match msg {
-                    WatchControl::Shutdown => return,
-                    WatchControl::Update(paths) => {
-                        watched_files.clear();
-                        let mut desired_dirs: HashSet<PathBuf> = HashSet::new();
-
-                        for p in paths {
-                            let pb = PathBuf::from(&p);
-                            let key = normalize_watch_key(&pb);
-                            watched_files.insert(key, p);
-                            if let Some(parent) = pb.parent() {
-                                if !parent.as_os_str().is_empty() && parent.exists() {
-                                    desired_dirs.insert(parent.to_path_buf());
-                                }
-                            }
-                        }
-
-                        if let Some(w) = watcher.as_mut() {
-                            for old_dir in watched_dirs.difference(&desired_dirs) {
-                                let _ = w.unwatch(old_dir);
-                            }
-                            for new_dir in desired_dirs.difference(&watched_dirs) {
-                                let _ = w.watch(new_dir, RecursiveMode::NonRecursive);
-                            }
-                        }
-                        watched_dirs = desired_dirs;
-                    }
+            // Drain queued control messages without a polling timer.
+            loop {
+                match ctrl_rx.try_recv() {
+                    Ok(WatchControl::Shutdown) => return,
+                    Ok(WatchControl::Update(paths)) => apply_watch_update(
+                        paths,
+                        &mut watcher,
+                        &mut watched_dirs,
+                        &mut watched_files,
+                        &mut watched_by_dir,
+                    ),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
                 }
             }
 
-            let timeout = if pending_paths.is_empty() {
-                Duration::from_millis(200)
+            let deadline = if pending_paths.is_empty() {
+                None
             } else {
-                Duration::from_millis(50)
+                last_event_at.map(|t| t + Duration::from_millis(WATCH_DEBOUNCE_MS))
             };
+            let timeout = deadline
+                .map(|d| d.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_secs(3600));
 
-            match fs_rx.recv_timeout(timeout) {
-                Ok(Ok(event)) => {
-                    let now = Instant::now();
-                    for ev_path in event.paths {
-                        let key = normalize_watch_key(&ev_path);
-                        if let Some(orig) = watched_files.get(&key) {
-                            let ignore = self_write_until
-                                .lock()
-                                .ok()
-                                .and_then(|map| map.get(&key).copied())
-                                .map(|until| now < until)
-                                .unwrap_or(false);
-                            if !ignore {
-                                pending_paths.insert(orig.clone());
-                                last_event_at = Some(now);
-                            }
-                        }
+            // Idle = blocked on the channels (0 wakeups/sec); pending = wake at
+            // the debounce deadline.
+            crossbeam_channel::select! {
+                recv(ctrl_rx) -> msg => {
+                    match msg {
+                        Ok(WatchControl::Shutdown) => return,
+                        Ok(WatchControl::Update(paths)) => apply_watch_update(
+                            paths,
+                            &mut watcher,
+                            &mut watched_dirs,
+                            &mut watched_files,
+                            &mut watched_by_dir,
+                        ),
+                        Err(_) => return,
                     }
                 }
-                Ok(Err(_)) => {}
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
+                recv(fs_rx) -> event => {
+                    match event {
+                        Ok(Ok(event)) => {
+                            let now = Instant::now();
+                            for ev_path in event.paths {
+                                // Cheap filename pre-filter: ignore unrelated
+                                // files in the same folder without touching the
+                                // filesystem.
+                                let matches_open_file = ev_path
+                                    .parent()
+                                    .and_then(|parent| watched_by_dir.get(parent))
+                                    .zip(ev_path.file_name())
+                                    .map(|(names, name)| {
+                                        names.contains(&watch_file_name(name))
+                                    })
+                                    .unwrap_or(false);
+                                if !matches_open_file {
+                                    continue;
+                                }
+                                let key = normalize_watch_key(&ev_path);
+                                if let Some(orig) = watched_files.get(&key) {
+                                    let ignore = self_write_until
+                                        .lock()
+                                        .ok()
+                                        .and_then(|map| map.get(&key).copied())
+                                        .map(|until| now < until)
+                                        .unwrap_or(false);
+                                    if !ignore {
+                                        pending_paths.insert(orig.clone());
+                                        last_event_at = Some(now);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Err(_)) => {}
+                        Err(_) => return,
+                    }
+                }
+                default(timeout) => {}
             }
 
             if let Some(t) = last_event_at {
@@ -433,6 +556,10 @@ fn ensure_watcher_thread(app: &AppHandle, state: &AppFileState) -> Result<Sender
     Ok(ctrl_tx)
 }
 
+/* -------------------------------------------------------------------------- */
+/* Commands                                                                   */
+/* -------------------------------------------------------------------------- */
+
 #[tauri::command]
 pub fn get_platform() -> &'static str {
     if cfg!(target_os = "windows") {
@@ -445,7 +572,9 @@ pub fn get_platform() -> &'static str {
 }
 
 #[tauri::command]
-pub fn get_initial_files(state: State<'_, AppFileState>) -> Vec<LoadedFilePayload> {
+pub async fn get_initial_files(
+    state: State<'_, AppFileState>,
+) -> Result<Vec<LoadedFilePayload>, String> {
     if let Ok(mut ready) = state.renderer_ready.lock() {
         *ready = true;
     }
@@ -455,42 +584,49 @@ pub fn get_initial_files(state: State<'_, AppFileState>) -> Vec<LoadedFilePayloa
         .map(|mut g| g.drain(..).collect())
         .unwrap_or_default();
 
-    let mut out = Vec::new();
-    for p in paths {
-        if let Ok(loaded) = load_file_from_disk(&p) {
-            out.push(loaded);
-        }
-    }
-    out
+    Ok(tauri::async_runtime::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .filter_map(|p| load_file_from_disk(&p).ok())
+            .collect()
+    })
+    .await
+    .unwrap_or_default())
 }
 
 #[tauri::command]
-pub fn read_file(file_path: String) -> Result<LoadedFilePayload, String> {
-    load_file_from_disk(Path::new(&file_path))
+pub async fn read_file(file_path: String) -> Result<LoadedFilePayload, String> {
+    tauri::async_runtime::spawn_blocking(move || load_file_from_disk(Path::new(&file_path)))
+        .await
+        .map_err(|e| format!("Failed to read file: {}", e))?
 }
 
 #[tauri::command]
-pub fn stat_files(file_paths: Vec<String>) -> Vec<FileStatInfo> {
-    file_paths
-        .into_iter()
-        .map(|fp| {
-            let p = Path::new(&fp);
-            match fs::metadata(p) {
-                Ok(meta) if meta.is_file() => FileStatInfo {
-                    file_path: fp,
-                    exists: true,
-                    mtime_ms: system_time_to_ms(meta.modified()).unwrap_or(0.0),
-                    size: meta.len(),
-                },
-                _ => FileStatInfo {
-                    file_path: fp,
-                    exists: false,
-                    mtime_ms: 0.0,
-                    size: 0,
-                },
-            }
-        })
-        .collect()
+pub async fn stat_files(file_paths: Vec<String>) -> Vec<FileStatInfo> {
+    tauri::async_runtime::spawn_blocking(move || {
+        file_paths
+            .into_iter()
+            .map(|fp| {
+                let p = Path::new(&fp);
+                match fs::metadata(p) {
+                    Ok(meta) if meta.is_file() => FileStatInfo {
+                        file_path: fp,
+                        exists: true,
+                        mtime_ms: system_time_to_ms(meta.modified()).unwrap_or(0.0),
+                        size: meta.len(),
+                    },
+                    _ => FileStatInfo {
+                        file_path: fp,
+                        exists: false,
+                        mtime_ms: 0.0,
+                        size: 0,
+                    },
+                }
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -505,7 +641,7 @@ pub fn set_watched_paths(
 }
 
 #[tauri::command]
-pub fn write_file(
+pub async fn write_file(
     state: State<'_, AppFileState>,
     file_path: String,
     content: String,
@@ -522,46 +658,77 @@ pub fn write_file(
         );
     }
 
-    let encoded = encode_text(&content, eol, enc);
-    write_text_file(&pb, &encoded)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let encoded = encode_text(&content, eol, enc);
+        write_text_file(&pb, &encoded)?;
 
-    let canonical = fs::canonicalize(&pb).unwrap_or(pb);
-    let display_path = strip_windows_verbatim(&canonical);
-    let meta = fs::metadata(&canonical).ok();
+        let canonical = fs::canonicalize(&pb).unwrap_or(pb);
+        let display_path = strip_windows_verbatim(&canonical);
+        let meta = fs::metadata(&canonical).ok();
 
-    Ok(SaveFileResult {
-        title: file_title(&canonical),
-        language: detect_language(&canonical).to_owned(),
-        file_path: display_path,
-        encoding: enc,
-        mtime_ms: meta.as_ref().and_then(|m| system_time_to_ms(m.modified())),
-        size: meta.as_ref().map(|m| m.len()),
+        Ok::<SaveFileResult, String>(SaveFileResult {
+            title: file_title(&canonical),
+            language: detect_language(&canonical).to_owned(),
+            file_path: display_path,
+            encoding: enc,
+            mtime_ms: meta.as_ref().and_then(|m| system_time_to_ms(m.modified())),
+            size: meta.as_ref().map(|m| m.len()),
+        })
     })
+    .await
+    .map_err(|e| format!("Failed to save file: {}", e))?
 }
 
-#[tauri::command]
-pub fn load_session(app: AppHandle, state: State<'_, AppFileState>) -> SessionStatePayload {
-    let app_data_dir = resolve_app_data_dir(&app);
+/* -------------------------------------------------------------------------- */
+/* Session persistence                                                        */
+/* -------------------------------------------------------------------------- */
+
+fn empty_session() -> SessionLoadPayload {
+    SessionLoadPayload {
+        active_tab_id: None,
+        tabs: Vec::new(),
+    }
+}
+
+fn legacy_to_load_payload(session: SessionStatePayload) -> SessionLoadPayload {
+    SessionLoadPayload {
+        active_tab_id: session.active_tab_id,
+        tabs: session
+            .tabs
+            .into_iter()
+            .map(|t| SessionTabMeta {
+                id: t.id,
+                title: t.title,
+                file_path: t.file_path,
+                language: t.language,
+                eol: t.eol,
+                encoding: t.encoding,
+                dirty: t.dirty,
+                has_draft: false,
+                content: Some(t.content),
+                mtime_ms: None,
+                size: None,
+            })
+            .collect(),
+    }
+}
+
+fn load_session_impl(app: &AppHandle, tracker: &Arc<Mutex<SessionTracker>>) -> SessionLoadPayload {
+    let app_data_dir = resolve_app_data_dir(app);
     maybe_migrate_electron_session(&app_data_dir);
 
     let session_path = app_data_dir.join("session.json");
     let drafts_dir = app_data_dir.join("drafts");
 
     if !session_path.exists() {
-        return load_legacy_session_txt().unwrap_or(SessionStatePayload {
-            active_tab_id: None,
-            tabs: Vec::new(),
-        });
+        return load_legacy_session_txt()
+            .map(legacy_to_load_payload)
+            .unwrap_or_else(empty_session);
     }
 
     let raw = match fs::read_to_string(&session_path) {
         Ok(s) => s,
-        Err(_) => {
-            return SessionStatePayload {
-                active_tab_id: None,
-                tabs: Vec::new(),
-            };
-        }
+        Err(_) => return empty_session(),
     };
 
     let parsed: PersistedSessionRecord = match serde_json::from_str(&raw) {
@@ -573,18 +740,12 @@ pub fn load_session(app: AppHandle, state: State<'_, AppFileState>) -> SessionSt
                 .unwrap_or(0);
             let bad_path = app_data_dir.join(format!("session.json.bad-{}", stamp));
             let _ = fs::rename(&session_path, bad_path);
-            return SessionStatePayload {
-                active_tab_id: None,
-                tabs: Vec::new(),
-            };
+            return empty_session();
         }
     };
 
-    let mut tracker = state
-        .session_tracker
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let mut tabs: Vec<EditorTab> = Vec::new();
+    let mut tracker = tracker.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tabs: Vec<SessionTabMeta> = Vec::new();
 
     for entry in parsed.tabs {
         let draft_file = entry
@@ -599,63 +760,83 @@ pub fn load_session(app: AppHandle, state: State<'_, AppFileState>) -> SessionSt
             tracker.owned_drafts.insert(df.clone());
         }
 
-        let draft_path = draft_file.as_ref().map(|df| drafts_dir.join(df));
-        if let (Some(df), Some(dp)) = (&draft_file, &draft_path) {
-            if dp.is_file() {
-                match fs::read_to_string(dp) {
-                    Ok(content) => {
-                        tracker.last_draft_content.insert(df.clone(), content.clone());
-                        let language = if entry.language.is_empty() {
-                            "plaintext".to_owned()
-                        } else {
-                            entry.language
-                        };
-                        tabs.push(EditorTab {
-                            id: entry.id,
-                            title: entry.title,
-                            file_path: entry.file_path,
-                            content,
-                            language,
-                            eol: entry.eol,
-                            encoding: entry.encoding,
-                            dirty: entry.dirty,
-                        });
-                    }
-                    Err(_) => {
-                        tracker.protected_drafts.insert(df.clone());
-                    }
-                }
-                continue;
+        let mut handled = false;
+        if let Some(ref df) = draft_file {
+            let draft_path = drafts_dir.join(df);
+            if draft_path.is_file() {
+                // Draft text stays on disk until the tab is first activated.
+                let disk_meta = entry
+                    .file_path
+                    .as_ref()
+                    .and_then(|fp| fs::metadata(fp).ok());
+                let language = if entry.language.is_empty() {
+                    "plaintext".to_owned()
+                } else {
+                    entry.language.clone()
+                };
+                tabs.push(SessionTabMeta {
+                    id: entry.id.clone(),
+                    title: entry.title.clone(),
+                    file_path: entry.file_path.clone(),
+                    language,
+                    eol: entry.eol,
+                    encoding: entry.encoding,
+                    dirty: entry.dirty,
+                    has_draft: true,
+                    content: None,
+                    mtime_ms: disk_meta
+                        .as_ref()
+                        .and_then(|m| system_time_to_ms(m.modified())),
+                    size: disk_meta.as_ref().map(|m| m.len()),
+                });
+                handled = true;
             }
         }
+        if handled {
+            continue;
+        }
 
-        if let Some(ref fp) = entry.file_path {
-            let pb = Path::new(fp);
-            if pb.is_file() {
-                match load_file_from_disk(pb) {
-                    Ok(loaded) => {
-                        let language = if entry.language.is_empty() {
-                            loaded.language
-                        } else {
-                            entry.language
-                        };
-                        tabs.push(EditorTab {
-                            id: entry.id,
-                            title: loaded.title,
-                            file_path: Some(loaded.file_path),
-                            content: loaded.content,
-                            language,
-                            eol: loaded.eol,
-                            encoding: Some(loaded.encoding),
-                            dirty: false,
-                        });
-                    }
-                    Err(_) => {
-                        if let Some(ref df) = draft_file {
-                            tracker.protected_drafts.insert(df.clone());
-                        }
-                    }
+        match entry.file_path {
+            Some(fp) => {
+                let pb = Path::new(&fp);
+                if pb.is_file() {
+                    let meta = fs::metadata(pb).ok();
+                    tabs.push(SessionTabMeta {
+                        id: entry.id,
+                        title: entry.title,
+                        file_path: Some(fp),
+                        language: entry.language,
+                        eol: entry.eol,
+                        encoding: entry.encoding,
+                        dirty: entry.dirty,
+                        has_draft: false,
+                        content: None,
+                        mtime_ms: meta.as_ref().and_then(|m| system_time_to_ms(m.modified())),
+                        size: meta.as_ref().map(|m| m.len()),
+                    });
                 }
+            }
+            None => {
+                // Untitled tab whose draft vanished before the first debounced
+                // write: keep the tab rather than silently dropping it.
+                let language = if entry.language.is_empty() {
+                    "plaintext".to_owned()
+                } else {
+                    entry.language
+                };
+                tabs.push(SessionTabMeta {
+                    id: entry.id,
+                    title: entry.title,
+                    file_path: None,
+                    language,
+                    eol: entry.eol,
+                    encoding: entry.encoding,
+                    dirty: entry.dirty,
+                    has_draft: false,
+                    content: Some(String::new()),
+                    mtime_ms: None,
+                    size: None,
+                });
             }
         }
     }
@@ -664,19 +845,18 @@ pub fn load_session(app: AppHandle, state: State<'_, AppFileState>) -> SessionSt
         .active_tab_id
         .or_else(|| tabs.first().map(|t| t.id.clone()));
 
-    SessionStatePayload {
+    SessionLoadPayload {
         active_tab_id,
         tabs,
     }
 }
 
-#[tauri::command]
-pub fn save_session(
-    app: AppHandle,
-    state: State<'_, AppFileState>,
-    payload: SessionStatePayload,
+fn save_session_meta_impl(
+    app: &AppHandle,
+    tracker: &Arc<Mutex<SessionTracker>>,
+    payload: SessionMetaPayload,
 ) {
-    let app_data_dir = resolve_app_data_dir(&app);
+    let app_data_dir = resolve_app_data_dir(app);
     let session_path = app_data_dir.join("session.json");
     let drafts_dir = app_data_dir.join("drafts");
 
@@ -684,31 +864,19 @@ pub fn save_session(
         return;
     }
 
-    let mut tracker = state
-        .session_tracker
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut tracker = tracker.lock().unwrap_or_else(|e| e.into_inner());
     let mut keep_drafts: HashSet<String> = HashSet::new();
     let mut persisted_tabs: Vec<PersistedTabRecord> = Vec::with_capacity(payload.tabs.len());
 
     for tab in payload.tabs {
-        let mut draft_file: Option<String> = None;
-        if tab.file_path.is_none() || tab.dirty {
+        let draft_file = if tab.file_path.is_none() || tab.dirty {
             let df = format!("{}.txt", tab.id);
             keep_drafts.insert(df.clone());
             tracker.owned_drafts.insert(df.clone());
-            let changed = tracker
-                .last_draft_content
-                .get(&df)
-                .map(|prev| prev != &tab.content)
-                .unwrap_or(true);
-            if changed {
-                if write_file_atomic(&drafts_dir.join(&df), tab.content.as_bytes()).is_ok() {
-                    tracker.last_draft_content.insert(df.clone(), tab.content);
-                }
-            }
-            draft_file = Some(df);
-        }
+            Some(df)
+        } else {
+            None
+        };
 
         persisted_tabs.push(PersistedTabRecord {
             id: tab.id,
@@ -728,7 +896,7 @@ pub fn save_session(
     };
 
     if let Ok(json) = serde_json::to_string_pretty(&record) {
-        let _ = write_file_atomic(&session_path, json.as_bytes());
+        let _ = write_file_atomic_fast(&session_path, json.as_bytes());
     }
 
     let owned_list: Vec<String> = tracker.owned_drafts.iter().cloned().collect();
@@ -739,16 +907,109 @@ pub fn save_session(
         match fs::remove_file(drafts_dir.join(&df)) {
             Ok(_) => {
                 tracker.owned_drafts.remove(&df);
-                tracker.last_draft_content.remove(&df);
+                tracker.last_draft_hash.remove(&df);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 tracker.owned_drafts.remove(&df);
-                tracker.last_draft_content.remove(&df);
+                tracker.last_draft_hash.remove(&df);
             }
             Err(_) => {}
         }
     }
 }
+
+/// Tab ids come from the renderer; reject anything that could escape the
+/// drafts directory.
+fn is_safe_tab_id(tab_id: &str) -> bool {
+    !tab_id.is_empty()
+        && tab_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn save_draft_impl(
+    app: &AppHandle,
+    tracker: &Arc<Mutex<SessionTracker>>,
+    tab_id: &str,
+    content: &str,
+) -> Result<(), String> {
+    if !is_safe_tab_id(tab_id) {
+        return Err("Invalid tab id.".to_owned());
+    }
+    let drafts_dir = resolve_app_data_dir(app).join("drafts");
+    fs::create_dir_all(&drafts_dir)
+        .map_err(|e| format!("Failed to create drafts folder: {}", e))?;
+
+    let draft_name = format!("{}.txt", tab_id);
+    let hash = content_hash(content);
+    let mut tracker = tracker.lock().unwrap_or_else(|e| e.into_inner());
+    tracker.owned_drafts.insert(draft_name.clone());
+    if tracker.last_draft_hash.get(&draft_name) == Some(&hash) {
+        return Ok(());
+    }
+    write_file_atomic_fast(&drafts_dir.join(&draft_name), content.as_bytes())?;
+    tracker.last_draft_hash.insert(draft_name, hash);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn load_session(
+    app: AppHandle,
+    state: State<'_, AppFileState>,
+) -> Result<SessionLoadPayload, String> {
+    let tracker = state.session_tracker();
+    Ok(
+        tauri::async_runtime::spawn_blocking(move || load_session_impl(&app, &tracker))
+            .await
+            .unwrap_or_else(|_| empty_session()),
+    )
+}
+
+#[tauri::command]
+pub async fn save_session_meta(
+    app: AppHandle,
+    state: State<'_, AppFileState>,
+    payload: SessionMetaPayload,
+) -> Result<(), String> {
+    let tracker = state.session_tracker();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        save_session_meta_impl(&app, &tracker, payload)
+    })
+    .await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_draft(
+    app: AppHandle,
+    state: State<'_, AppFileState>,
+    tab_id: String,
+    content: String,
+) -> Result<(), String> {
+    let tracker = state.session_tracker();
+    tauri::async_runtime::spawn_blocking(move || save_draft_impl(&app, &tracker, &tab_id, &content))
+        .await
+        .map_err(|e| format!("Failed to save draft: {}", e))?
+}
+
+/// Load a draft's text on demand (restored dirty tabs are hydrated lazily).
+#[tauri::command]
+pub async fn read_draft(app: AppHandle, tab_id: String) -> Result<String, String> {
+    if !is_safe_tab_id(&tab_id) {
+        return Err("Invalid tab id.".to_owned());
+    }
+    let drafts_dir = resolve_app_data_dir(&app).join("drafts");
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = drafts_dir.join(format!("{}.txt", tab_id));
+        fs::read_to_string(&path).map_err(|e| format!("Failed to read draft: {}", e))
+    })
+    .await
+    .map_err(|e| format!("Failed to read draft: {}", e))?
+}
+
+/* -------------------------------------------------------------------------- */
+/* Misc commands                                                              */
+/* -------------------------------------------------------------------------- */
 
 #[tauri::command]
 pub fn reveal_in_explorer(app: AppHandle, target_path: String) -> Result<(), String> {
@@ -758,8 +1019,24 @@ pub fn reveal_in_explorer(app: AppHandle, target_path: String) -> Result<(), Str
 }
 
 #[tauri::command]
-pub fn get_file_details(file_path: String) -> FileDetailsPayload {
-    let pb = PathBuf::from(&file_path);
+pub async fn get_file_details(file_path: String) -> FileDetailsPayload {
+    tauri::async_runtime::spawn_blocking(move || file_details_impl(&file_path))
+        .await
+        .unwrap_or_else(|_| FileDetailsPayload {
+            exists: false,
+            real_path: None,
+            is_symlink: None,
+            size: None,
+            created_ms: None,
+            modified_ms: None,
+            accessed_ms: None,
+            read_only: None,
+            note: None,
+        })
+}
+
+fn file_details_impl(file_path: &str) -> FileDetailsPayload {
+    let pb = PathBuf::from(file_path);
     let sym_meta = match fs::symlink_metadata(&pb) {
         Ok(m) => m,
         Err(_) => {
@@ -778,8 +1055,10 @@ pub fn get_file_details(file_path: String) -> FileDetailsPayload {
     };
 
     let is_symlink = sym_meta.file_type().is_symlink();
-    let canonical = fs::canonicalize(&pb).ok().map(|p| strip_windows_verbatim(&p));
-    let real_path = canonical.filter(|c| is_symlink || c != &file_path);
+    let canonical = fs::canonicalize(&pb)
+        .ok()
+        .map(|p| strip_windows_verbatim(&p));
+    let real_path = canonical.filter(|c| is_symlink || c != file_path);
 
     let meta = fs::metadata(&pb).unwrap_or(sym_meta);
     let note = if cfg!(windows) && file_path.starts_with(r"\\") {
@@ -827,6 +1106,10 @@ pub fn set_zoom(window: WebviewWindow, factor: f64) -> Result<(), String> {
         .set_zoom(clamped)
         .map_err(|e| format!("Failed to set zoom factor: {}", e))
 }
+
+/* -------------------------------------------------------------------------- */
+/* Google font discovery                                                      */
+/* -------------------------------------------------------------------------- */
 
 fn normalize_font_family(raw_name: &str) -> String {
     let trimmed = match raw_name.rfind('(') {
@@ -936,14 +1219,55 @@ fn scan_font_dir(
     }
 }
 
-#[tauri::command]
-pub fn get_installed_google_fonts(state: State<'_, AppFileState>) -> Vec<String> {
-    if let Ok(cache) = state.cached_google_fonts.lock() {
-        if let Some(ref list) = *cache {
-            return list.clone();
+#[cfg(windows)]
+fn scan_google_fonts_windows(known_lower: &HashSet<String>) -> HashMap<String, String> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+    use winreg::types::FromRegValue;
+    use winreg::RegKey;
+
+    let mut found: HashMap<String, String> = HashMap::new();
+    let hives = [
+        RegKey::predef(HKEY_LOCAL_MACHINE),
+        RegKey::predef(HKEY_CURRENT_USER),
+    ];
+
+    for hive in hives {
+        let Ok(key) = hive.open_subkey_with_flags(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
+            KEY_READ,
+        ) else {
+            continue;
+        };
+        for item in key.enum_values() {
+            let Ok((raw_name, value)) = item else {
+                continue;
+            };
+            let value_data = match String::from_reg_value(&value) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            for part in raw_name.split('&') {
+                let family = normalize_font_family(part);
+                if family.is_empty() {
+                    continue;
+                }
+                let lower = family.to_lowercase();
+                // Match the family name *first*; only stat the font file for
+                // the handful of candidates instead of every installed font.
+                if !(lower.starts_with("google ") || known_lower.contains(&lower)) {
+                    continue;
+                }
+                if !is_font_file_present(&value_data) {
+                    continue;
+                }
+                found.entry(lower).or_insert(family);
+            }
         }
     }
+    found
+}
 
+fn scan_installed_google_fonts() -> Vec<String> {
     let known_lower: HashSet<String> = KNOWN_GOOGLE_EDITOR_FONT_NAMES
         .iter()
         .map(|s| s.to_lowercase())
@@ -961,46 +1285,10 @@ pub fn get_installed_google_fonts(state: State<'_, AppFileState>) -> Vec<String>
         })
         .collect();
 
-    let mut found: HashMap<String, String> = HashMap::new();
-
     #[cfg(windows)]
-    {
-        let reg_keys = [
-            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
-            r"HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
-        ];
-        for key in reg_keys {
-            let mut cmd = Command::new("reg.exe");
-            cmd.args(["query", key]).creation_flags(CREATE_NO_WINDOW);
-            if let Ok(output) = cmd.output() {
-                if output.status.success() {
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    for line in stdout.lines() {
-                        let trimmed = line.trim();
-                        let Some((raw_name, rest)) = trimmed.split_once("REG_SZ")
-                            .or_else(|| trimmed.split_once("REG_EXPAND_SZ"))
-                        else {
-                            continue;
-                        };
-                        let value_data = rest.trim();
-                        if !is_font_file_present(value_data) {
-                            continue;
-                        }
-                        for part in raw_name.split('&') {
-                            let family = normalize_font_family(part);
-                            if family.is_empty() {
-                                continue;
-                            }
-                            let lower = family.to_lowercase();
-                            if lower.starts_with("google ") || known_lower.contains(&lower) {
-                                found.entry(lower).or_insert(family);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let found: HashMap<String, String> = scan_google_fonts_windows(&known_lower);
+    #[cfg(not(windows))]
+    let mut found: HashMap<String, String> = HashMap::new();
 
     #[cfg(target_os = "macos")]
     {
@@ -1033,40 +1321,55 @@ pub fn get_installed_google_fonts(state: State<'_, AppFileState>) -> Vec<String>
 
     let mut result: Vec<String> = found.into_values().collect();
     result.sort_by_key(|a| a.to_lowercase());
-
-    if let Ok(mut cache) = state.cached_google_fonts.lock() {
-        *cache = Some(result.clone());
-    }
     result
 }
 
 #[tauri::command]
-pub fn get_text_scale_factor() -> f64 {
-    #[cfg(windows)]
+pub async fn get_installed_google_fonts(
+    state: State<'_, AppFileState>,
+) -> Result<Vec<String>, String> {
+    let cache = state.google_fonts_cache();
+    if let Some(list) = cache.lock().ok().and_then(|guard| guard.clone()) {
+        return Ok(list);
+    }
+    let result = tauri::async_runtime::spawn_blocking(scan_installed_google_fonts)
+        .await
+        .unwrap_or_default();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(result.clone());
+    }
+    Ok(result)
+}
+
+#[cfg(windows)]
+fn read_text_scale_factor_windows() -> f64 {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+    use winreg::RegKey;
+
+    if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(r"Software\Microsoft\Accessibility", KEY_READ)
     {
-        let mut cmd = Command::new("reg.exe");
-        cmd.args([
-            "query",
-            r"HKCU\Software\Microsoft\Accessibility",
-            "/v",
-            "TextScaleFactor",
-        ])
-        .creation_flags(CREATE_NO_WINDOW);
-        if let Ok(output) = cmd.output() {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                for token in stdout.split_whitespace() {
-                    if let Some(hex) = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X"))
-                    {
-                        if let Ok(percent) = u32::from_str_radix(hex, 16) {
-                            if percent > 100 && percent <= 225 {
-                                return (percent as f64) / 100.0;
-                            }
-                        }
-                    }
-                }
+        if let Ok(percent) = key.get_value::<u32, _>("TextScaleFactor") {
+            if percent > 100 && percent <= 225 {
+                return (percent as f64) / 100.0;
             }
         }
     }
     1.0
+}
+
+#[tauri::command]
+pub async fn get_text_scale_factor() -> f64 {
+    tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(windows)]
+        {
+            read_text_scale_factor_windows()
+        }
+        #[cfg(not(windows))]
+        {
+            1.0
+        }
+    })
+    .await
+    .unwrap_or(1.0)
 }

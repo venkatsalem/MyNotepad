@@ -17,10 +17,12 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "6"
 notify = "7"
+crossbeam-channel = "0.5"
 encoding_rs = "0.8"
 aes-gcm = "0.10"
 scrypt = "0.11"
@@ -31,9 +33,20 @@ arboard = "3"
 url = "2"
 unicode-normalization = "0.1"
 
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
 [profile.release]
 panic = "abort"
 codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+# scrypt is the only CPU-hot dependency; build it at full speed while the rest
+# of the binary stays size-optimized.
+[profile.release.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.scrypt]
+opt-level = 3

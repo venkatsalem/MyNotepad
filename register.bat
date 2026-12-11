@@ -5,12 +5,13 @@ REM Run this from the project root. Re-run after the exe location changes (e.g.,
 setlocal
 
 set "EXE="
-if exist "%~dp0release\MyNotepad-win32-x64\MyNotepad.exe" set "EXE=%~dp0release\MyNotepad-win32-x64\MyNotepad.exe"
+if exist "%~dp0src-tauri\target\release\mynotepad.exe" set "EXE=%~dp0src-tauri\target\release\mynotepad.exe"
+if not defined EXE if exist "%~dp0release\MyNotepad-win32-x64\MyNotepad.exe" set "EXE=%~dp0release\MyNotepad-win32-x64\MyNotepad.exe"
 if not defined EXE if exist "%~dp0release\MyNotepad-win32-arm64\MyNotepad.exe" set "EXE=%~dp0release\MyNotepad-win32-arm64\MyNotepad.exe"
 if not defined EXE if exist "%~dp0MyNotepad.exe" set "EXE=%~dp0MyNotepad.exe"
 
 if not defined EXE (
-    echo [ERROR] Could not find MyNotepad.exe. Run "npm run package" first.
+    echo [ERROR] Could not find mynotepad.exe. Run "npm run tauri build" first.
     exit /b 1
 )
 

@@ -1,5 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import Editor from '@monaco-editor/react';
+import React, {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react';
 import type * as monaco from 'monaco-editor';
 import {
   AlignCenter,
@@ -31,20 +38,32 @@ import {
   WrapText,
   X
 } from 'lucide-react';
-import { FileDetailsModal, encodingLabel } from './FileDetailsModal';
-import { VaultModal } from './VaultModal';
-import {
-  AVAILABLE_LANGUAGES,
-  detectLanguageFromPath
-} from '../shared/languages';
-import {
-  EditorTab,
-  LineEnding,
+import { detectLanguageFromPath } from '../shared/languages';
+import type {
   LoadedFilePayload,
+  LineEnding,
+  SessionLoadPayload,
+  SessionTabMeta,
   TabAlignment,
+  TabState,
   ThemePreference,
   UiStyle
 } from '../shared/types';
+import { StatusBar } from './StatusBar';
+import {
+  type EditorPaneHandle
+} from './editor/EditorPane';
+
+// The editor (and all of Monaco) loads after the window shell is painted.
+const EditorPane = lazy(() =>
+  import('./editor/EditorPane').then((module) => ({ default: module.EditorPane }))
+);
+const VaultModal = lazy(() =>
+  import('./VaultModal').then((module) => ({ default: module.VaultModal }))
+);
+const FileDetailsModal = lazy(() =>
+  import('./FileDetailsModal').then((module) => ({ default: module.FileDetailsModal }))
+);
 
 const PLATFORM: string =
   typeof window !== 'undefined' && window.myNotepad?.platform
@@ -65,8 +84,83 @@ const REVEAL_LABEL = IS_MAC
     ? 'Reveal in Explorer'
     : 'Show in File Manager';
 
+const MAX_FIND_DECORATIONS = 2000;
+const FIND_LIMIT = 10000;
+const DRAFT_SAVE_DELAY_MS = 1000;
+
 function makeTabId(): string {
   return `tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** Fast 64-bit-ish content fingerprint without keeping a second text copy. */
+function hashText(text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193);
+    h2 = Math.imul(h2 ^ code, 0x85ebca6b) ^ (h2 >>> 13);
+  }
+  return `${text.length}:${h1 >>> 0}:${h2 >>> 0}`;
+}
+
+function samePath(a: string, b: string): boolean {
+  return IS_WINDOWS ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function toSessionMeta(tabs: TabState[]): SessionTabMeta[] {
+  return tabs.map((t) => ({
+    id: t.id,
+    title: t.title,
+    filePath: t.filePath,
+    language: t.language,
+    eol: t.eol,
+    encoding: t.encoding,
+    dirty: t.dirty
+  }));
+}
+
+function freshUntitled(existing: TabState[], title?: string): TabState {
+  return {
+    id: makeTabId(),
+    title: title ?? nextUntitledTitle(existing),
+    filePath: null,
+    language: 'plaintext',
+    eol: DEFAULT_EOL,
+    dirty: false,
+    loaded: true,
+    hasDraft: false
+  };
+}
+
+function errorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+}
+
+/**
+ * One shared boot fetch. React StrictMode runs session effects twice in
+ * development; sharing this promise prevents the second run from draining the
+ * one-shot CLI file list or double-reading the session.
+ */
+let bootDataPromise:
+  | Promise<{
+      initialFiles: LoadedFilePayload[];
+      session: SessionLoadPayload | null;
+    }>
+  | null = null;
+
+function loadBootData() {
+  if (!bootDataPromise) {
+    bootDataPromise = (async () => {
+      const initialFiles = await window.myNotepad
+        .getInitialFiles()
+        .catch(() => [] as LoadedFilePayload[]);
+      const session = await window.myNotepad.loadSession().catch(() => null);
+      return { initialFiles, session };
+    })();
+  }
+  return bootDataPromise;
 }
 
 type FontFamilyPreset =
@@ -161,7 +255,7 @@ function isLikelyMonospaceFont(fontCss: string): boolean {
   );
 }
 
-function nextUntitledTitle(existingTabs: EditorTab[]): string {
+function nextUntitledTitle(existingTabs: TabState[]): string {
   let n = 1;
   const used = new Set(existingTabs.map((t) => t.title));
   while (used.has(`Untitled-${n}`)) n++;
@@ -172,7 +266,8 @@ interface DiskSnapshot {
   filePath: string;
   mtimeMs: number;
   size: number;
-  diskContent: string;
+  /** Fingerprint of the disk text; null when the tab was restored lazily. */
+  contentHash: string | null;
   eol: LineEnding;
   dismissedSignature?: string;
 }
@@ -221,6 +316,7 @@ export const App: React.FC = () => {
     return 'auto';
   });
   const [installedGoogleFonts, setInstalledGoogleFonts] = useState<string[]>([]);
+  const googleFontsLoadedRef = useRef(false);
   const [systemDark, setSystemDark] = useState(() =>
     window.matchMedia('(prefers-color-scheme: dark)').matches
   );
@@ -243,19 +339,21 @@ export const App: React.FC = () => {
       : '400';
   });
 
-  const [tabs, setTabs] = useState<EditorTab[]>([]);
+  const [tabs, setTabs] = useState<TabState[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>('');
   const [sessionLoaded, setSessionLoaded] = useState(false);
-  const [detailsTab, setDetailsTab] = useState<EditorTab | null>(null);
+  const [editorReady, setEditorReady] = useState(false);
+  const [detailsTab, setDetailsTab] = useState<{ tabId: string; text: string } | null>(
+    null
+  );
 
-  const [cursorPos, setCursorPos] = useState({ line: 1, column: 1, selected: 0 });
   const [isDragOver, setIsDragOver] = useState(false);
   const [tabMenu, setTabMenu] = useState<{
     x: number;
     y: number;
-    tab: EditorTab;
+    tab: TabState;
   } | null>(null);
-  const [closePromptTab, setClosePromptTab] = useState<EditorTab | null>(null);
+  const [closePromptTab, setClosePromptTab] = useState<TabState | null>(null);
   const [diskPromptQueue, setDiskPromptQueue] = useState<DiskChangePrompt[]>([]);
   const [showSettings, setShowSettings] = useState(false);
   const [showVault, setShowVault] = useState(false);
@@ -277,22 +375,33 @@ export const App: React.FC = () => {
   const [findError, setFindError] = useState(false);
   const [matchCount, setMatchCount] = useState(0);
   const [currentMatchIdx, setCurrentMatchIdx] = useState(-1);
+  const [findEpoch, setFindEpoch] = useState(0);
 
-  const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
-  const monacoRef = useRef<typeof monaco | null>(null);
-  const tabsRef = useRef<EditorTab[]>(tabs);
+  const paneRef = useRef<EditorPaneHandle | null>(null);
+  const tabsRef = useRef<TabState[]>(tabs);
   const activeTabIdRef = useRef<string>(activeTabId);
   const draggedTabIdRef = useRef<string | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const matchesRef = useRef<monaco.editor.FindMatch[]>([]);
-  const findDecorationsRef = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const allFindDecorationsRef =
+    useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const currentFindDecorationRef =
+    useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const currentMatchIdxRef = useRef<number>(-1);
   currentMatchIdxRef.current = currentMatchIdx;
   const diskSnapshotRef = useRef<Map<string, DiskSnapshot>>(new Map());
-  const suppressModelChangeRef = useRef(false);
   const isCheckingDiskRef = useRef(false);
   const recheckDiskQueuedRef = useRef(false);
+  const findOpenRef = useRef(false);
+  findOpenRef.current = findOpen;
+
+  // Document text lives in Monaco models. This map only holds text for tabs
+  // that have not been materialized into a model yet.
+  const pendingTextRef = useRef<Map<string, string>>(new Map());
+  const dirtyTabIdsRef = useRef<Set<string>>(new Set());
+  const draftTimersRef = useRef<Map<string, number>>(new Map());
+  const hydrateInFlightRef = useRef<Set<string>>(new Set());
 
   tabsRef.current = tabs;
   activeTabIdRef.current = activeTabId;
@@ -316,9 +425,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     document.documentElement.setAttribute('data-style', uiStyle);
     localStorage.setItem('mynotepad.uiStyle', uiStyle);
-    requestAnimationFrame(() => {
-      monacoRef.current?.editor.remeasureFonts();
-    });
+    requestAnimationFrame(() => paneRef.current?.remeasureFonts());
   }, [uiStyle]);
 
   useEffect(() => {
@@ -342,7 +449,11 @@ export const App: React.FC = () => {
     [installedGoogleFonts]
   );
 
+  // Installed-font discovery spawns registry/file work, so it only runs when
+  // the Settings dialog is actually opened.
   useEffect(() => {
+    if (!showSettings || googleFontsLoadedRef.current) return;
+    googleFontsLoadedRef.current = true;
     let active = true;
     void window.myNotepad
       .getInstalledGoogleFonts()
@@ -356,12 +467,12 @@ export const App: React.FC = () => {
         });
       })
       .catch(() => {
-        // ignore if font query fails
+        googleFontsLoadedRef.current = false;
       });
     return () => {
       active = false;
     };
-  }, []);
+  }, [showSettings]);
 
   const resolvedFontFamily = useMemo(() => {
     const fallback = IS_MAC
@@ -385,7 +496,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     localStorage.setItem('mynotepad.fontFamily', fontFamilyPref);
-    const runRemeasure = () => monacoRef.current?.editor.remeasureFonts();
+    const runRemeasure = () => paneRef.current?.remeasureFonts();
     requestAnimationFrame(runRemeasure);
     if ('fonts' in document) {
       void document.fonts.ready.then(runRemeasure);
@@ -422,12 +533,12 @@ export const App: React.FC = () => {
   }, [fontSize]);
 
   useEffect(() => {
-    monacoRef.current?.editor.remeasureFonts();
+    paneRef.current?.remeasureFonts();
   }, [effectiveEditorFontSize]);
 
   useEffect(() => {
     localStorage.setItem('mynotepad.fontWeight', fontWeightPref);
-    const runRemeasure = () => monacoRef.current?.editor.remeasureFonts();
+    const runRemeasure = () => paneRef.current?.remeasureFonts();
     requestAnimationFrame(runRemeasure);
     if ('fonts' in document) {
       const primary = resolvedFontFamily.split(',')[0]?.trim() || 'monospace';
@@ -454,12 +565,77 @@ export const App: React.FC = () => {
     void window.myNotepad.setTitle(`${prefix}${activeTab.title}${suffix} — MyNotepad`);
   }, [activeTab?.id, activeTab?.title, activeTab?.filePath, activeTab?.dirty]);
 
+  /* ------------------------------------------------------------------ */
+  /* Text access helpers                                                 */
+  /* ------------------------------------------------------------------ */
+
+  const getTabText = useCallback((tabId: string): string | null => {
+    const fromModel = paneRef.current?.getValue(tabId);
+    if (fromModel !== null && fromModel !== undefined) return fromModel;
+    const pending = pendingTextRef.current.get(tabId);
+    return pending !== undefined ? pending : null;
+  }, []);
+
+  const setTabText = useCallback((tabId: string, text: string) => {
+    const pane = paneRef.current;
+    if (pane?.hasModel(tabId)) {
+      pane.setValue(tabId, text);
+    } else {
+      pendingTextRef.current.set(tabId, text);
+    }
+  }, []);
+
+  const clearDraftTimer = useCallback((tabId: string) => {
+    const timer = draftTimersRef.current.get(tabId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      draftTimersRef.current.delete(tabId);
+    }
+  }, []);
+
+  const scheduleDraftSave = useCallback(
+    (tabId: string) => {
+      clearDraftTimer(tabId);
+      const handle = window.setTimeout(() => {
+        draftTimersRef.current.delete(tabId);
+        if (!dirtyTabIdsRef.current.has(tabId)) return;
+        const text = getTabText(tabId);
+        if (text === null) return;
+        void window.myNotepad.saveDraft(tabId, text).catch(() => {});
+      }, DRAFT_SAVE_DELAY_MS);
+      draftTimersRef.current.set(tabId, handle);
+    },
+    [clearDraftTimer, getTabText]
+  );
+
+  const markTabDirty = useCallback(
+    (tabId: string) => {
+      scheduleDraftSave(tabId);
+      if (dirtyTabIdsRef.current.has(tabId)) return;
+      const exists = tabsRef.current.some((t) => t.id === tabId);
+      if (!exists) return;
+      dirtyTabIdsRef.current.add(tabId);
+      setTabs((prev) =>
+        prev.map((t) => (t.id === tabId ? { ...t, dirty: true } : t))
+      );
+    },
+    [scheduleDraftSave]
+  );
+
+  const flushDirtyDrafts = useCallback(() => {
+    for (const tabId of dirtyTabIdsRef.current) {
+      const text = getTabText(tabId);
+      if (text === null) continue;
+      void window.myNotepad.saveDraft(tabId, text).catch(() => {});
+    }
+  }, [getTabText]);
+
   const recordDiskSnapshot = useCallback(
     (
       tabId: string,
       info: {
         filePath: string;
-        content: string;
+        content?: string | null;
         eol: LineEnding;
         mtimeMs?: number;
         size?: number;
@@ -469,119 +645,221 @@ export const App: React.FC = () => {
         filePath: info.filePath,
         mtimeMs: info.mtimeMs ?? 0,
         size: info.size ?? 0,
-        diskContent: info.content,
+        contentHash: info.content === undefined || info.content === null
+          ? null
+          : hashText(info.content),
         eol: info.eol
       });
     },
     []
   );
 
-  // Open loaded file payload(s) into tabs, deduplicating by filePath
+  const disposeTabResources = useCallback((tabId: string) => {
+    paneRef.current?.disposeModel(tabId);
+    pendingTextRef.current.delete(tabId);
+    diskSnapshotRef.current.delete(tabId);
+    dirtyTabIdsRef.current.delete(tabId);
+    const timer = draftTimersRef.current.get(tabId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      draftTimersRef.current.delete(tabId);
+    }
+  }, []);
+
+  const editorPaneOptions = useMemo<monaco.editor.IStandaloneEditorConstructionOptions>(
+    () => ({
+      fontFamily: resolvedFontFamily,
+      fontSize: effectiveEditorFontSize,
+      fontWeight: fontWeightPref,
+      fontLigatures: false,
+      // Monaco's default translate3d layer hinting puts the text on its own
+      // GPU layer, which makes Chromium drop ClearType (LCD) antialiasing
+      // and fall back to blurry grayscale text, especially on Windows.
+      disableLayerHinting: true,
+      disableMonospaceOptimizations: !isLikelyMonospaceFont(resolvedFontFamily),
+      cursorWidth: uiStyle === 'classic' ? 3 : 2,
+      lineNumbersMinChars: uiStyle === 'classic' ? 5 : 4,
+      scrollbar: {
+        verticalScrollbarSize: uiStyle === 'classic' ? 20 : 16,
+        horizontalScrollbarSize: uiStyle === 'classic' ? 20 : 16
+      },
+      wordWrap: wordWrap ? 'on' : 'off',
+      minimap: { enabled: showMinimap },
+      scrollBeyondLastLine: false,
+      smoothScrolling: uiStyle !== 'classic',
+      renderWhitespace: 'selection',
+      bracketPairColorization: { enabled: true },
+      padding: { top: 8, bottom: 8 },
+      tabSize: 2
+    }),
+    [
+      resolvedFontFamily,
+      effectiveEditorFontSize,
+      fontWeightPref,
+      uiStyle,
+      wordWrap,
+      showMinimap
+    ]
+  );
+
+  /* ------------------------------------------------------------------ */
+  /* Opening + lazy hydration                                            */
+  /* ------------------------------------------------------------------ */
+
   const openLoadedFiles = useCallback(
     (files: LoadedFilePayload[]) => {
       if (files.length === 0) return;
-      setTabs((prev) => {
-        const next = [...prev];
-        let targetId = activeTabIdRef.current;
+      const next = [...tabsRef.current];
+      let targetId = activeTabIdRef.current;
 
-        for (const file of files) {
-          const existing = next.find(
-            (t) =>
-              t.filePath &&
-              (IS_WINDOWS
-                ? t.filePath.toLowerCase() === file.filePath.toLowerCase()
-                : t.filePath === file.filePath)
-          );
-          if (existing) {
-            targetId = existing.id;
-            continue;
+      for (const file of files) {
+        const existing = next.find(
+          (t) => t.filePath && samePath(t.filePath, file.filePath)
+        );
+        if (existing) {
+          targetId = existing.id;
+          // Never replace an unsaved draft with the on-disk version; the
+          // hydrate effect will read the draft instead.
+          if (!existing.loaded && !existing.dirty) {
+            pendingTextRef.current.set(existing.id, file.content);
+            recordDiskSnapshot(existing.id, file);
+            const idx = next.findIndex((t) => t.id === existing.id);
+            if (idx >= 0) {
+              next[idx] = {
+                ...existing,
+                loaded: true,
+                hasDraft: false,
+                title: file.title,
+                language: existing.language || file.language,
+                eol: file.eol,
+                encoding: file.encoding,
+                mtimeMs: file.mtimeMs,
+                size: file.size,
+                loadError: undefined
+              };
+            }
           }
-          // Replace single clean empty Untitled tab on file open for neatness
-          if (
-            next.length === 1 &&
-            !next[0].filePath &&
-            !next[0].dirty &&
-            next[0].content === ''
-          ) {
-            const oldId = next[0].id;
-            disposeMonacoModel(oldId);
-            diskSnapshotRef.current.delete(oldId);
-            const tab: EditorTab = {
-              id: makeTabId(),
-              title: file.title,
-              filePath: file.filePath,
-              content: file.content,
-              language: file.language,
-              eol: file.eol,
-              encoding: file.encoding,
-              dirty: false
-            };
-            recordDiskSnapshot(tab.id, file);
-            next[0] = tab;
-            targetId = tab.id;
-          } else {
-            const tab: EditorTab = {
-              id: makeTabId(),
-              title: file.title,
-              filePath: file.filePath,
-              content: file.content,
-              language: file.language,
-              eol: file.eol,
-              encoding: file.encoding,
-              dirty: false
-            };
-            recordDiskSnapshot(tab.id, file);
-            next.push(tab);
-            targetId = tab.id;
-          }
+          continue;
         }
 
-        if (targetId) setActiveTabId(targetId);
-        return next;
-      });
+        const newTab: TabState = {
+          id: makeTabId(),
+          title: file.title,
+          filePath: file.filePath,
+          language: file.language,
+          eol: file.eol,
+          encoding: file.encoding,
+          dirty: false,
+          loaded: true,
+          hasDraft: false,
+          mtimeMs: file.mtimeMs,
+          size: file.size
+        };
+        pendingTextRef.current.set(newTab.id, file.content);
+        recordDiskSnapshot(newTab.id, file);
+
+        // Replace a lone, clean, empty Untitled tab for neatness.
+        if (
+          next.length === 1 &&
+          !next[0].filePath &&
+          !next[0].dirty &&
+          (getTabText(next[0].id) ?? '') === ''
+        ) {
+          disposeTabResources(next[0].id);
+          next[0] = newTab;
+        } else {
+          next.push(newTab);
+        }
+        targetId = newTab.id;
+      }
+
+      tabsRef.current = next;
+      setTabs(next);
+      if (targetId) {
+        activeTabIdRef.current = targetId;
+        setActiveTabId(targetId);
+      }
+    },
+    [disposeTabResources, getTabText, recordDiskSnapshot]
+  );
+
+  const hydrateTab = useCallback(
+    async (tabId: string) => {
+      const tab = tabsRef.current.find((t) => t.id === tabId);
+      if (!tab || tab.loaded) return;
+      if (!tab.hasDraft && !tab.filePath) {
+        pendingTextRef.current.set(tabId, '');
+        setTabs((prev) =>
+          prev.map((t) => (t.id === tabId ? { ...t, loaded: true } : t))
+        );
+        return;
+      }
+      if (hydrateInFlightRef.current.has(tabId)) return;
+      hydrateInFlightRef.current.add(tabId);
+      try {
+        let loaded: LoadedFilePayload;
+        if (tab.hasDraft) {
+          try {
+            const draftText = await window.myNotepad.readDraft(tabId);
+            loaded = {
+              filePath: tab.filePath ?? '',
+              title: tab.title,
+              content: draftText,
+              language: tab.language,
+              eol: tab.eol,
+              encoding: tab.encoding ?? 'utf8',
+              mtimeMs: tab.mtimeMs,
+              size: tab.size
+            };
+          } catch (draftErr) {
+            if (!tab.filePath) throw draftErr;
+            loaded = await window.myNotepad.readFile(tab.filePath);
+          }
+        } else {
+          loaded = await window.myNotepad.readFile(tab.filePath!);
+        }
+
+        pendingTextRef.current.set(tabId, loaded.content);
+        // A draft is not the on-disk baseline; the boot pass already recorded
+        // it so external-change detection stays accurate.
+        if (!tab.hasDraft && loaded.filePath) {
+          recordDiskSnapshot(tabId, loaded);
+        }
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.id === tabId
+              ? {
+                  ...t,
+                  loaded: true,
+                  hasDraft: false,
+                  title: loaded.title,
+                  language: t.language || loaded.language,
+                  eol: loaded.eol,
+                  encoding: loaded.encoding,
+                  mtimeMs: loaded.mtimeMs ?? t.mtimeMs,
+                  size: loaded.size ?? t.size,
+                  loadError: undefined
+                }
+              : t
+          )
+        );
+      } catch (err) {
+        const message = errorMessage(err);
+        setTabs((prev) =>
+          prev.map((t) => (t.id === tabId ? { ...t, loadError: message } : t))
+        );
+      } finally {
+        hydrateInFlightRef.current.delete(tabId);
+      }
     },
     [recordDiskSnapshot]
   );
 
-  const disposeMonacoModel = (tabId: string) => {
-    const m = monacoRef.current;
-    if (!m) return;
-    const model = m.editor
-      .getModels()
-      .find((mod) => mod.uri.path.endsWith(`/${tabId}`) || mod.uri.toString() === tabId);
-    if (model) model.dispose();
-  };
-
   const applyReloadedFileToTab = useCallback(
     (tabId: string, loaded: LoadedFilePayload) => {
-      const m = monacoRef.current;
-      const ed = editorRef.current;
-      if (m) {
-        const model = m.editor
-          .getModels()
-          .find(
-            (mod) =>
-              mod.uri.path.endsWith(`/${tabId}`) || mod.uri.toString() === tabId
-          );
-        if (model) {
-          const isCurrentActive =
-            activeTabIdRef.current === tabId && ed?.getModel() === model;
-          const viewState = isCurrentActive ? ed.saveViewState() : null;
-          suppressModelChangeRef.current = true;
-          try {
-            if (model.getValue() !== loaded.content) {
-              model.setValue(loaded.content);
-            }
-            m.editor.setModelLanguage(model, loaded.language);
-          } finally {
-            suppressModelChangeRef.current = false;
-          }
-          if (isCurrentActive && viewState) {
-            ed.restoreViewState(viewState);
-          }
-        }
-      }
-
+      setTabText(tabId, loaded.content);
+      clearDraftTimer(tabId);
+      dirtyTabIdsRef.current.delete(tabId);
       recordDiskSnapshot(tabId, loaded);
       setTabs((prev) =>
         prev.map((t) =>
@@ -590,33 +868,25 @@ export const App: React.FC = () => {
                 ...t,
                 title: loaded.title,
                 filePath: loaded.filePath,
-                content: loaded.content,
                 language: loaded.language,
                 eol: loaded.eol,
                 encoding: loaded.encoding,
-                dirty: false
+                dirty: false,
+                loaded: true,
+                hasDraft: false,
+                mtimeMs: loaded.mtimeMs,
+                size: loaded.size
               }
             : t
         )
       );
-
-      if (activeTabIdRef.current === tabId && ed) {
-        requestAnimationFrame(() => {
-          const pos = ed.getPosition();
-          const sel = ed.getSelection();
-          const model = ed.getModel();
-          const selected =
-            sel && model ? model.getValueInRange(sel).length : 0;
-          setCursorPos({
-            line: pos?.lineNumber ?? 1,
-            column: pos?.column ?? 1,
-            selected
-          });
-        });
-      }
     },
-    [recordDiskSnapshot]
+    [clearDraftTimer, recordDiskSnapshot, setTabText]
   );
+
+  /* ------------------------------------------------------------------ */
+  /* Disk change detection                                               */
+  /* ------------------------------------------------------------------ */
 
   const enqueueDiskPrompt = useCallback((prompt: DiskChangePrompt) => {
     setDiskPromptQueue((prev) => {
@@ -638,17 +908,13 @@ export const App: React.FC = () => {
       try {
         const currentTabs = tabsRef.current.filter((t) => Boolean(t.filePath));
         const filterSet = targetPaths
-          ? new Set(
-              targetPaths.map((p) => (IS_WINDOWS ? p.toLowerCase() : p))
-            )
+          ? new Set(targetPaths.map((p) => (IS_WINDOWS ? p.toLowerCase() : p)))
           : null;
         const candidateTabs = filterSet
           ? currentTabs.filter(
               (t) =>
                 t.filePath &&
-                filterSet.has(
-                  IS_WINDOWS ? t.filePath.toLowerCase() : t.filePath
-                )
+                filterSet.has(IS_WINDOWS ? t.filePath.toLowerCase() : t.filePath)
             )
           : currentTabs;
 
@@ -658,10 +924,7 @@ export const App: React.FC = () => {
           candidateTabs.map((t) => t.filePath!)
         );
         const statByPath = new Map(
-          stats.map((s) => [
-            IS_WINDOWS ? s.filePath.toLowerCase() : s.filePath,
-            s
-          ])
+          stats.map((s) => [IS_WINDOWS ? s.filePath.toLowerCase() : s.filePath, s])
         );
 
         for (const tab of candidateTabs) {
@@ -677,33 +940,75 @@ export const App: React.FC = () => {
             continue;
           }
 
-          if (
-            snap &&
-            snap.mtimeMs === st.mtimeMs &&
-            snap.size === st.size
-          ) {
+          if (snap && snap.mtimeMs === st.mtimeMs && snap.size === st.size) {
             continue;
           }
 
           try {
             const loaded = await window.myNotepad.readFile(tab.filePath);
             const curSnap = diskSnapshotRef.current.get(tab.id);
+            const loadedHash = hashText(loaded.content);
+
+            if (!tab.loaded) {
+              // Lazy tab: never load text into Monaco just to check the disk.
+              if (!tab.dirty) {
+                diskSnapshotRef.current.set(tab.id, {
+                  filePath: tab.filePath,
+                  mtimeMs: loaded.mtimeMs ?? st.mtimeMs,
+                  size: loaded.size ?? st.size,
+                  contentHash: loadedHash,
+                  eol: loaded.eol
+                });
+                continue;
+              }
+              // Dirty draft tab: compare the on-disk text with the draft.
+              let draftText: string | null = null;
+              try {
+                draftText = await window.myNotepad.readDraft(tab.id);
+              } catch {
+                draftText = null;
+              }
+              if (
+                draftText !== null &&
+                draftText === loaded.content &&
+                tab.eol === loaded.eol
+              ) {
+                diskSnapshotRef.current.set(tab.id, {
+                  filePath: tab.filePath,
+                  mtimeMs: loaded.mtimeMs ?? st.mtimeMs,
+                  size: loaded.size ?? st.size,
+                  contentHash: loadedHash,
+                  eol: loaded.eol
+                });
+                continue;
+              }
+              const signature = `${loaded.mtimeMs ?? st.mtimeMs}:${loaded.size ?? st.size}:${loaded.content.length}`;
+              if (curSnap?.dismissedSignature === signature) continue;
+              enqueueDiskPrompt({
+                kind: 'modified',
+                tabId: tab.id,
+                signature,
+                diskLoaded: loaded
+              });
+              continue;
+            }
+
             if (
               curSnap &&
-              loaded.content === curSnap.diskContent &&
+              curSnap.contentHash === loadedHash &&
               loaded.eol === curSnap.eol
             ) {
               curSnap.mtimeMs = loaded.mtimeMs ?? st.mtimeMs;
               curSnap.size = loaded.size ?? st.size;
               continue;
             }
-            if (
-              !tab.dirty &&
-              loaded.content === tab.content &&
-              loaded.eol === tab.eol
-            ) {
-              recordDiskSnapshot(tab.id, loaded);
-              continue;
+
+            if (!tab.dirty) {
+              const currentText = getTabText(tab.id);
+              if (currentText !== null && loaded.content === currentText) {
+                recordDiskSnapshot(tab.id, loaded);
+                continue;
+              }
             }
 
             const signature = `${loaded.mtimeMs ?? st.mtimeMs}:${loaded.size ?? st.size}:${loaded.content.length}`;
@@ -727,11 +1032,11 @@ export const App: React.FC = () => {
         }
       }
     },
-    [enqueueDiskPrompt, recordDiskSnapshot]
+    [enqueueDiskPrompt, getTabText, recordDiskSnapshot]
   );
 
   const reloadTabFromDisk = useCallback(
-    async (tab: EditorTab) => {
+    async (tab: TabState) => {
       if (!tab.filePath) return;
       try {
         const loaded = await window.myNotepad.readFile(tab.filePath);
@@ -752,91 +1057,103 @@ export const App: React.FC = () => {
     [applyReloadedFileToTab, enqueueDiskPrompt]
   );
 
-  // Initial load: restore session + open any files passed via CLI / right-click
+  /* ------------------------------------------------------------------ */
+  /* Boot: restore session metadata, then open shell files               */
+  /* ------------------------------------------------------------------ */
+
   useEffect(() => {
     let cancelled = false;
-    void (async () => {
-      const session = await window.myNotepad.loadSession();
-      if (cancelled) return;
-
-      let restoredTabs = session.tabs;
-      let nextActiveId = session.activeTabId;
-
-      if (restoredTabs.length === 0) {
-        const fresh: EditorTab = {
-          id: makeTabId(),
-          title: 'Untitled-1',
-          filePath: null,
-          content: '',
-          language: 'plaintext',
-          eol: DEFAULT_EOL,
-          dirty: false
-        };
-        restoredTabs = [fresh];
-        nextActiveId = fresh.id;
-      }
-
-      const fileTabs = restoredTabs.filter((t) => Boolean(t.filePath));
-      if (fileTabs.length > 0) {
-        try {
-          const stats = await window.myNotepad.statFiles(
-            fileTabs.map((t) => t.filePath!)
-          );
-          const statByPath = new Map(
-            stats.map((s) => [
-              IS_WINDOWS ? s.filePath.toLowerCase() : s.filePath,
-              s
-            ])
-          );
-          for (const t of fileTabs) {
-            if (!t.filePath) continue;
-            const st = statByPath.get(
-              IS_WINDOWS ? t.filePath.toLowerCase() : t.filePath
-            );
-            if (!t.dirty && st?.exists) {
-              recordDiskSnapshot(t.id, {
-                filePath: t.filePath,
-                content: t.content,
-                eol: t.eol,
-                mtimeMs: st.mtimeMs,
-                size: st.size
-              });
-            } else if (t.dirty && st?.exists) {
-              try {
-                const diskFile = await window.myNotepad.readFile(t.filePath);
-                recordDiskSnapshot(t.id, diskFile);
-              } catch {
-                // ignore unreadable baseline
-              }
-            }
-          }
-        } catch {
-          // non-fatal
-        }
-      }
-      if (cancelled) return;
-
-      setTabs(restoredTabs);
-      setActiveTabId(nextActiveId || restoredTabs[0].id);
-      setSessionLoaded(true);
-
-      // Only now: this call also tells the main process the renderer is ready
-      // for shell-opened files, which must not race the restore above.
-      const initialFiles = await window.myNotepad.getInitialFiles();
-      if (cancelled) return;
-      if (initialFiles.length > 0) {
-        openLoadedFiles(initialFiles);
-      }
-    })();
 
     const unsub = window.myNotepad.onOpenFileFromShell((file) => {
       openLoadedFiles([file]);
     });
+
+    void (async () => {
+      // One shared fetch: signals renderer readiness, returns CLI files, and
+      // restores session metadata without reading every open file.
+      const { initialFiles, session } = await loadBootData();
+      if (cancelled) return;
+
+      const restored: TabState[] = [];
+      const dirtyBaselines: Array<{ tabId: string; filePath: string }> = [];
+
+      for (const meta of session?.tabs ?? []) {
+        const hasContent = meta.content !== undefined;
+        if (hasContent) pendingTextRef.current.set(meta.id, meta.content!);
+        restored.push({
+          id: meta.id,
+          title: meta.title,
+          filePath: meta.filePath,
+          language: meta.language === 'c' ? 'cpp' : meta.language,
+          eol: meta.eol,
+          encoding: meta.encoding,
+          dirty: meta.dirty,
+          loaded: hasContent,
+          hasDraft: meta.hasDraft ?? false,
+          mtimeMs: meta.mtimeMs,
+          size: meta.size
+        });
+        if (!hasContent && meta.filePath) {
+          diskSnapshotRef.current.set(meta.id, {
+            filePath: meta.filePath,
+            mtimeMs: meta.mtimeMs ?? 0,
+            size: meta.size ?? 0,
+            contentHash: null,
+            eol: meta.eol
+          });
+        }
+        if (meta.dirty && meta.filePath) {
+          dirtyBaselines.push({ tabId: meta.id, filePath: meta.filePath });
+        }
+      }
+
+      if (restored.length === 0) {
+        const fresh = freshUntitled([], 'Untitled-1');
+        pendingTextRef.current.set(fresh.id, '');
+        restored.push(fresh);
+      }
+
+      tabsRef.current = restored;
+      setTabs(restored);
+      const sessionActive = session?.activeTabId ?? null;
+      const nextActive =
+        sessionActive && restored.some((t) => t.id === sessionActive)
+          ? sessionActive
+          : restored[0].id;
+      activeTabIdRef.current = nextActive;
+      setActiveTabId(nextActive);
+      setSessionLoaded(true);
+
+      if (initialFiles.length > 0) openLoadedFiles(initialFiles);
+
+      // Re-establish the on-disk baseline for dirty tabs so external edits are
+      // detected correctly without holding a second copy of the text.
+      void Promise.all(
+        dirtyBaselines.map(async ({ tabId, filePath }) => {
+          try {
+            const loaded = await window.myNotepad.readFile(filePath);
+            recordDiskSnapshot(tabId, loaded);
+          } catch {
+            // ignore unreadable baseline
+          }
+        })
+      );
+    })();
+
     return () => {
       cancelled = true;
       unsub();
     };
   }, [openLoadedFiles, recordDiskSnapshot]);
+
+  // Hydrate the active tab on demand (first click of a restored tab).
+  useEffect(() => {
+    if (!sessionLoaded) return;
+    const tab = tabs.find((t) => t.id === activeTabId);
+    if (tab && !tab.loaded && !tab.loadError) {
+      void hydrateTab(tab.id);
+    }
+  }, [sessionLoaded, activeTabId, tabs, hydrateTab]);
 
   const watchedPathsKey = useMemo(() => {
     const paths = Array.from(
@@ -848,7 +1165,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!sessionLoaded) return;
     const paths = JSON.parse(watchedPathsKey) as string[];
-    void window.myNotepad.setWatchedPaths(paths);
+    void window.myNotepad.setWatchedPaths(paths).catch(() => {});
   }, [watchedPathsKey, sessionLoaded]);
 
   useEffect(() => {
@@ -856,17 +1173,15 @@ export const App: React.FC = () => {
     const unsubWatch = window.myNotepad.onDiskFilesChanged((changedPaths) => {
       void checkFilesOnDisk(changedPaths);
     });
+    // A single focus source: the Tauri window event. The DOM `focus` listener
+    // used to fire in addition and queue a duplicate disk sweep on every
+    // Alt-Tab.
     const unsubWinFocus = window.myNotepad.onWindowFocused(() => {
       void checkFilesOnDisk();
     });
-    const onFocus = () => {
-      void checkFilesOnDisk();
-    };
-    window.addEventListener('focus', onFocus);
     return () => {
       unsubWatch();
       unsubWinFocus();
-      window.removeEventListener('focus', onFocus);
     };
   }, [sessionLoaded, checkFilesOnDisk]);
 
@@ -881,7 +1196,8 @@ export const App: React.FC = () => {
         filePath: existingSnap?.filePath ?? prompt.diskLoaded.filePath,
         mtimeMs: existingSnap?.mtimeMs ?? prompt.diskLoaded.mtimeMs ?? 0,
         size: existingSnap?.size ?? prompt.diskLoaded.size ?? 0,
-        diskContent: existingSnap?.diskContent ?? prompt.diskLoaded.content,
+        contentHash:
+          existingSnap?.contentHash ?? hashText(prompt.diskLoaded.content),
         eol: existingSnap?.eol ?? prompt.diskLoaded.eol,
         dismissedSignature: prompt.signature
       });
@@ -910,106 +1226,121 @@ export const App: React.FC = () => {
     setActiveTabId(activeDiskPrompt.tabId);
   }, [activeDiskPrompt?.tabId, activeDiskPrompt?.kind, tabs.length]);
 
-  // Flush the latest edits when the window closes or reloads: the debounced
-  // save below may not have run for the last keystrokes.
+  /* ------------------------------------------------------------------ */
+  /* Session persistence                                                 */
+  /* ------------------------------------------------------------------ */
+
   const sessionLoadedRef = useRef(false);
   sessionLoadedRef.current = sessionLoaded;
+
   useEffect(() => {
-    const onBeforeUnload = () => {
+    const flush = () => {
       if (!sessionLoadedRef.current) return;
       try {
-        window.myNotepad.saveSessionSync({
-          activeTabId: activeTabIdRef.current,
-          tabs: tabsRef.current
-        });
+        void window.myNotepad
+          .saveSessionMeta({
+            activeTabId: activeTabIdRef.current,
+            tabs: toSessionMeta(tabsRef.current)
+          })
+          .catch(() => {});
+        flushDirtyDrafts();
       } catch {
         // never block closing
       }
     };
+    const onBeforeUnload = () => flush();
+    const onBlur = () => flush();
     window.addEventListener('beforeunload', onBeforeUnload);
-    return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, []);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [flushDirtyDrafts]);
 
-  // Persist session + drafts on changes (debounced)
+  // Metadata-only session save: tiny JSON, never the document text.
   useEffect(() => {
     if (!sessionLoaded) return;
     const timer = setTimeout(() => {
-      void window.myNotepad.saveSession({
-        activeTabId,
-        tabs
-      });
+      void window.myNotepad
+        .saveSessionMeta({
+          activeTabId,
+          tabs: toSessionMeta(tabs)
+        })
+        .catch(() => {});
     }, 350);
     return () => clearTimeout(timer);
   }, [tabs, activeTabId, sessionLoaded]);
 
-  // Close context menus / dialogs on outside click / Esc
-  useEffect(() => {
-    if (!tabMenu && !closePromptTab && !showSettings && !activeDiskPrompt) return;
-    const onClick = () => setTabMenu(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setTabMenu(null);
-        setClosePromptTab(null);
-        setShowSettings(false);
-        if (activeDiskPrompt) dismissActiveDiskPrompt();
-      }
-    };
-    window.addEventListener('click', onClick);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('click', onClick);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [tabMenu, closePromptTab, showSettings, activeDiskPrompt, dismissActiveDiskPrompt]);
+  /* ------------------------------------------------------------------ */
+  /* Tab commands                                                        */
+  /* ------------------------------------------------------------------ */
 
   const handleNewTab = useCallback(() => {
-    setTabs((prev) => {
-      const fresh: EditorTab = {
-        id: makeTabId(),
-        title: nextUntitledTitle(prev),
-        filePath: null,
-        content: '',
-        language: 'plaintext',
-        eol: DEFAULT_EOL,
-        dirty: false
-      };
-      setActiveTabId(fresh.id);
-      return [...prev, fresh];
-    });
+    const next = [...tabsRef.current, freshUntitled(tabsRef.current)];
+    const created = next[next.length - 1];
+    pendingTextRef.current.set(created.id, '');
+    tabsRef.current = next;
+    setTabs(next);
+    activeTabIdRef.current = created.id;
+    setActiveTabId(created.id);
   }, []);
 
   const handleOpenFiles = useCallback(async () => {
-    const files = await window.myNotepad.openFilesDialog();
-    openLoadedFiles(files);
+    try {
+      const files = await window.myNotepad.openFilesDialog();
+      openLoadedFiles(files);
+    } catch (err) {
+      window.alert(`Could not open file(s).\n\n${errorMessage(err)}`);
+    }
   }, [openLoadedFiles]);
 
   const saveTab = useCallback(
-    async (tab: EditorTab, forceSaveAs = false): Promise<boolean> => {
-      // Edits typed while the save was in flight keep the tab dirty.
-      const markSaved = (
-        t: EditorTab,
-        changes: Partial<EditorTab>
-      ): EditorTab =>
-        t.content === tab.content && t.eol === tab.eol
+    async (tab: TabState, forceSaveAs = false): Promise<boolean> => {
+      let text = getTabText(tab.id);
+      if (text === null) {
+        await hydrateTab(tab.id);
+        text = getTabText(tab.id);
+      }
+      if (text === null) {
+        window.alert(`Could not read the contents of "${tab.title}".`);
+        return false;
+      }
+      const savedText = text;
+      const savedEol = tab.eol;
+
+      const markSaved = (t: TabState, changes: Partial<TabState>): TabState => {
+        const currentText = getTabText(t.id);
+        return currentText === savedText && t.eol === savedEol
           ? { ...t, ...changes, dirty: false }
           : { ...t, ...changes };
+      };
+
+      const markCleanIfUnchanged = (tabId: string) => {
+        const currentText = getTabText(tabId);
+        if (currentText === savedText) {
+          dirtyTabIdsRef.current.delete(tabId);
+          clearDraftTimer(tabId);
+        }
+      };
 
       try {
         if (tab.filePath && !forceSaveAs) {
           const res = await window.myNotepad.writeFile(
             tab.filePath,
-            tab.content,
+            savedText,
             tab.eol,
             tab.encoding
           );
           recordDiskSnapshot(tab.id, {
             filePath: res.filePath,
-            content: tab.content,
+            content: savedText,
             eol: tab.eol,
             mtimeMs: res.mtimeMs,
             size: res.size
           });
           setDiskPromptQueue((prev) => prev.filter((p) => p.tabId !== tab.id));
+          markCleanIfUnchanged(tab.id);
           setTabs((prev) =>
             prev.map((t) =>
               t.id === tab.id
@@ -1026,7 +1357,7 @@ export const App: React.FC = () => {
 
         const saved = await window.myNotepad.saveFileDialog(
           tab.title,
-          tab.content,
+          savedText,
           tab.eol,
           tab.encoding
         );
@@ -1034,12 +1365,13 @@ export const App: React.FC = () => {
 
         recordDiskSnapshot(tab.id, {
           filePath: saved.filePath,
-          content: tab.content,
+          content: savedText,
           eol: tab.eol,
           mtimeMs: saved.mtimeMs,
           size: saved.size
         });
         setDiskPromptQueue((prev) => prev.filter((p) => p.tabId !== tab.id));
+        markCleanIfUnchanged(tab.id);
         setTabs((prev) =>
           prev.map((t) =>
             t.id === tab.id
@@ -1054,146 +1386,56 @@ export const App: React.FC = () => {
         );
         return true;
       } catch (err) {
-        const raw = err instanceof Error ? err.message : String(err);
-        // ipcRenderer.invoke wraps main-process errors in a long prefix.
-        const message = raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
-        window.alert(`Could not save "${tab.title}".\n\n${message}`);
+        window.alert(`Could not save "${tab.title}".\n\n${errorMessage(err)}`);
         return false;
       }
     },
-    [recordDiskSnapshot]
+    [clearDraftTimer, getTabText, hydrateTab, recordDiskSnapshot]
   );
 
-  const forceCloseTab = useCallback((tabId: string) => {
-    disposeMonacoModel(tabId);
-    diskSnapshotRef.current.delete(tabId);
-    setDiskPromptQueue((prev) => prev.filter((p) => p.tabId !== tabId));
-    setTabs((prev) => {
-      const idx = prev.findIndex((t) => t.id === tabId);
-      const remaining = prev.filter((t) => t.id !== tabId);
+  const forceCloseTab = useCallback(
+    (tabId: string) => {
+      disposeTabResources(tabId);
+      setDiskPromptQueue((prev) => prev.filter((p) => p.tabId !== tabId));
+      const current = tabsRef.current;
+      const idx = current.findIndex((t) => t.id === tabId);
+      let remaining = current.filter((t) => t.id !== tabId);
       if (remaining.length === 0) {
-        const fresh: EditorTab = {
-          id: makeTabId(),
-          title: 'Untitled-1',
-          filePath: null,
-          content: '',
-          language: 'plaintext',
-          eol: DEFAULT_EOL,
-          dirty: false
-        };
+        const fresh = freshUntitled([], 'Untitled-1');
+        pendingTextRef.current.set(fresh.id, '');
+        remaining = [fresh];
+        tabsRef.current = remaining;
+        setTabs(remaining);
+        activeTabIdRef.current = fresh.id;
         setActiveTabId(fresh.id);
-        return [fresh];
+        return;
       }
       if (activeTabIdRef.current === tabId) {
-        const nextTab = remaining[Math.min(idx, remaining.length - 1)];
+        const nextIndex = idx < 0 ? 0 : Math.min(idx, remaining.length - 1);
+        const nextTab = remaining[nextIndex];
+        activeTabIdRef.current = nextTab.id;
         setActiveTabId(nextTab.id);
       }
-      return remaining;
-    });
-  }, []);
+      tabsRef.current = remaining;
+      setTabs(remaining);
+    },
+    [disposeTabResources]
+  );
 
   const requestCloseTab = useCallback(
-    (tab: EditorTab) => {
-      if (tab.dirty && (tab.filePath !== null || tab.content.length > 0)) {
+    (tab: TabState) => {
+      const text = getTabText(tab.id);
+      if (
+        tab.dirty &&
+        (tab.filePath !== null || (text?.length ?? 0) > 0 || Boolean(tab.hasDraft))
+      ) {
         setClosePromptTab(tab);
         return;
       }
       forceCloseTab(tab.id);
     },
-    [forceCloseTab]
+    [forceCloseTab, getTabText]
   );
-
-  // Global keyboard shortcuts
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const mod = IS_MAC ? e.metaKey : e.ctrlKey;
-      const key = e.key.toLowerCase();
-      if (mod && e.altKey && e.code === 'KeyF') {
-        e.preventDefault();
-        openFindBarRef.current(true);
-      } else if (mod && !e.altKey && key === 'f') {
-        e.preventDefault();
-        openFindBarRef.current(false);
-      } else if (e.ctrlKey && !e.metaKey && key === 'h') {
-        e.preventDefault();
-        openFindBarRef.current(true);
-      } else if (e.key === 'F3') {
-        e.preventDefault();
-        navigateMatchRef.current(e.shiftKey ? -1 : 1);
-      } else if (e.key === 'Escape' && findOpen) {
-        e.preventDefault();
-        setFindOpen(false);
-        findDecorationsRef.current?.clear();
-        editorRef.current?.focus();
-      } else if (mod && key === 'n') {
-        e.preventDefault();
-        handleNewTab();
-      } else if (mod && key === 'o') {
-        e.preventDefault();
-        void handleOpenFiles();
-      } else if (mod && e.shiftKey && key === 's') {
-        e.preventDefault();
-        const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
-        if (cur) void saveTab(cur, true);
-      } else if (mod && key === 's') {
-        e.preventDefault();
-        const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
-        if (cur) void saveTab(cur, false);
-      } else if (mod && !e.shiftKey && key === 'w') {
-        e.preventDefault();
-        const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
-        if (cur) requestCloseTab(cur);
-      } else if (e.ctrlKey && e.key === 'Tab') {
-        e.preventDefault();
-        const list = tabsRef.current;
-        if (list.length < 2) return;
-        const idx = list.findIndex((t) => t.id === activeTabIdRef.current);
-        const dir = e.shiftKey ? -1 : 1;
-        const next = list[(idx + dir + list.length) % list.length];
-        setActiveTabId(next.id);
-      } else if (e.key === 'F5' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault();
-        const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
-        if (cur?.filePath) void reloadTabFromDisk(cur);
-      } else if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.key === 'Enter') {
-        e.preventDefault();
-        const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
-        if (cur) setDetailsTab(cur);
-      } else if (e.altKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyZ') {
-        e.preventDefault();
-        setWordWrap((v) => !v);
-      } else if (mod && e.shiftKey && !e.altKey && e.code === 'KeyY') {
-        e.preventDefault();
-        setShowVault(true);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    handleNewTab,
-    handleOpenFiles,
-    saveTab,
-    requestCloseTab,
-    reloadTabFromDisk,
-    findOpen
-  ]);
-
-  // Update cursor/selection stats whenever switching active tab
-  useEffect(() => {
-    const ed = editorRef.current;
-    if (!ed) return;
-    const pos = ed.getPosition();
-    const sel = ed.getSelection();
-    const model = ed.getModel();
-    const selectedLen =
-      sel && model ? model.getValueInRange(sel).length : 0;
-    setCursorPos({
-      line: pos?.lineNumber ?? 1,
-      column: pos?.column ?? 1,
-      selected: selectedLen
-    });
-    ed.focus();
-  }, [activeTabId]);
 
   const clearTabDrag = useCallback(() => {
     draggedTabIdRef.current = null;
@@ -1209,7 +1451,7 @@ export const App: React.FC = () => {
     input.select();
   }, [renamingTabId]);
 
-  const startRenameTab = useCallback((tab: EditorTab) => {
+  const startRenameTab = useCallback((tab: TabState) => {
     if (tab.filePath) return;
     setTabMenu(null);
     setActiveTabId(tab.id);
@@ -1244,148 +1486,81 @@ export const App: React.FC = () => {
   const reorderTabs = useCallback(
     (sourceId: string, targetId: string, position: 'before' | 'after') => {
       if (sourceId === targetId) return;
-      setTabs((prev) => {
-        const fromIdx = prev.findIndex((t) => t.id === sourceId);
-        const toIdx = prev.findIndex((t) => t.id === targetId);
-        if (fromIdx === -1 || toIdx === -1) return prev;
-        const next = [...prev];
-        const [moved] = next.splice(fromIdx, 1);
-        let insertIdx = toIdx > fromIdx ? toIdx - 1 : toIdx;
-        if (position === 'after') insertIdx += 1;
-        insertIdx = Math.max(0, Math.min(insertIdx, next.length));
-        next.splice(insertIdx, 0, moved);
-        return next;
-      });
+      const current = tabsRef.current;
+      const fromIdx = current.findIndex((t) => t.id === sourceId);
+      const toIdx = current.findIndex((t) => t.id === targetId);
+      if (fromIdx === -1 || toIdx === -1) return;
+      const next = [...current];
+      const [moved] = next.splice(fromIdx, 1);
+      let insertIdx = toIdx > fromIdx ? toIdx - 1 : toIdx;
+      if (position === 'after') insertIdx += 1;
+      insertIdx = Math.max(0, Math.min(insertIdx, next.length));
+      next.splice(insertIdx, 0, moved);
+      tabsRef.current = next;
+      setTabs(next);
     },
     []
   );
 
+  /* ------------------------------------------------------------------ */
+  /* Find / Replace                                                      */
+  /* ------------------------------------------------------------------ */
+
+  const clearFindDecorations = useCallback(() => {
+    allFindDecorationsRef.current?.clear();
+    allFindDecorationsRef.current = null;
+    currentFindDecorationRef.current?.clear();
+    currentFindDecorationRef.current = null;
+  }, []);
+
   const applyFindHighlights = useCallback(
     (matches: monaco.editor.FindMatch[], activeIdx: number) => {
-      const ed = editorRef.current;
-      const m = monacoRef.current;
-      if (!ed || !m) return;
-      findDecorationsRef.current?.clear();
-      if (matches.length === 0) {
-        findDecorationsRef.current = null;
-        return;
-      }
-      findDecorationsRef.current = ed.createDecorationsCollection(
-        matches.map((match, idx) => ({
+      const ed = paneRef.current?.getEditor();
+      if (!ed) return;
+      allFindDecorationsRef.current?.clear();
+      currentFindDecorationRef.current?.clear();
+      allFindDecorationsRef.current = null;
+      currentFindDecorationRef.current = null;
+      if (matches.length === 0) return;
+
+      // Cap decorations so a 1-character query in a huge file does not create
+      // tens of thousands of DOM ranges; the count itself is still exact.
+      const shown = matches.slice(0, MAX_FIND_DECORATIONS);
+      allFindDecorationsRef.current = ed.createDecorationsCollection(
+        shown.map((match) => ({
           range: match.range,
           options: {
-            className:
-              idx === activeIdx ? 'find-current-highlight' : 'find-match-highlight',
+            className: 'find-match-highlight',
             overviewRuler: {
-              color: idx === activeIdx ? '#ff9632' : '#e6b80088',
-              position: m.editor.OverviewRulerLane.Center
+              color: '#e6b80088',
+              position: 2 as monaco.editor.OverviewRulerLane
             }
           }
         }))
       );
+      if (activeIdx >= 0 && matches[activeIdx]) {
+        currentFindDecorationRef.current = ed.createDecorationsCollection([
+          {
+            range: matches[activeIdx].range,
+            options: {
+              className: 'find-current-highlight',
+              overviewRuler: {
+                color: '#ff9632',
+                position: 2 as monaco.editor.OverviewRulerLane
+              }
+            }
+          }
+        ]);
+      }
     },
     []
   );
 
-  const openFindBar = useCallback((withReplace: boolean) => {
-    const ed = editorRef.current;
-    const model = ed?.getModel();
-    const sel = ed?.getSelection();
-    if (model && sel && !sel.isEmpty()) {
-      const selected = model.getValueInRange(sel);
-      if (selected && !selected.includes('\n') && selected.length <= 200) {
-        setFindQuery(selected);
-      }
-    }
-    setShowReplace(withReplace);
-    setFindOpen(true);
-    requestAnimationFrame(() => {
-      findInputRef.current?.focus();
-      findInputRef.current?.select();
-    });
-  }, []);
-
-  const closeFindBar = useCallback(() => {
-    setFindOpen(false);
-    findDecorationsRef.current?.clear();
-    findDecorationsRef.current = null;
-    matchesRef.current = [];
-    setMatchCount(0);
-    setCurrentMatchIdx(-1);
-    editorRef.current?.focus();
-  }, []);
-
-  const navigateMatch = useCallback(
-    (delta: number) => {
-      const ed = editorRef.current;
-      if (!ed) return;
-      if (!findOpen) {
-        openFindBar(false);
-        return;
-      }
-      const list = matchesRef.current;
-      if (list.length === 0) return;
-      const cur = currentMatchIdxRef.current;
-      const base = cur >= 0 ? cur : delta > 0 ? -1 : 0;
-      const nextIdx = (base + delta + list.length) % list.length;
-      const match = list[nextIdx];
-      setCurrentMatchIdx(nextIdx);
-      applyFindHighlights(list, nextIdx);
-      ed.setSelection(match.range);
-      ed.revealRangeInCenterIfOutsideViewport(match.range);
-    },
-    [findOpen, openFindBar, applyFindHighlights]
-  );
-
-  const replaceCurrent = useCallback(() => {
-    const ed = editorRef.current;
-    const list = matchesRef.current;
-    if (!ed || list.length === 0) return;
-    const idx =
-      currentMatchIdxRef.current >= 0 && currentMatchIdxRef.current < list.length
-        ? currentMatchIdxRef.current
-        : 0;
-    const match = list[idx];
-    ed.pushUndoStop();
-    ed.executeEdits('mynotepad-replace', [
-      { range: match.range, text: replaceText }
-    ]);
-    ed.pushUndoStop();
-    requestAnimationFrame(() => {
-      const updated = matchesRef.current;
-      if (updated.length > 0) {
-        const nextIdx = idx % updated.length;
-        setCurrentMatchIdx(nextIdx);
-        applyFindHighlights(updated, nextIdx);
-        ed.setSelection(updated[nextIdx].range);
-        ed.revealRangeInCenterIfOutsideViewport(updated[nextIdx].range);
-      }
-    });
-  }, [replaceText, applyFindHighlights]);
-
-  const replaceAll = useCallback(() => {
-    const ed = editorRef.current;
-    const list = matchesRef.current;
-    if (!ed || list.length === 0) return;
-    ed.pushUndoStop();
-    ed.executeEdits(
-      'mynotepad-replace-all',
-      list.map((match) => ({ range: match.range, text: replaceText }))
-    );
-    ed.pushUndoStop();
-  }, [replaceText]);
-
-  const openFindBarRef = useRef(openFindBar);
-  openFindBarRef.current = openFindBar;
-  const navigateMatchRef = useRef(navigateMatch);
-  navigateMatchRef.current = navigateMatch;
-
-  useEffect(() => {
-    const ed = editorRef.current;
-    const model = ed?.getModel();
+  const runFind = useCallback(() => {
+    const ed = paneRef.current?.getEditor();
+    const model = ed?.getModel() ?? null;
     if (!findOpen || !findQuery || !ed || !model) {
-      findDecorationsRef.current?.clear();
-      findDecorationsRef.current = null;
+      clearFindDecorations();
       matchesRef.current = [];
       setMatchCount(0);
       setCurrentMatchIdx(-1);
@@ -1397,8 +1572,7 @@ export const App: React.FC = () => {
       try {
         new RegExp(findQuery);
       } catch {
-        findDecorationsRef.current?.clear();
-        findDecorationsRef.current = null;
+        clearFindDecorations();
         matchesRef.current = [];
         setMatchCount(0);
         setCurrentMatchIdx(-1);
@@ -1406,22 +1580,22 @@ export const App: React.FC = () => {
         return;
       }
     }
-
     setFindError(false);
+
     const matches = model.findMatches(
       findQuery,
       false,
       useRegex,
       matchCase,
       wholeWord ? WORD_SEPARATORS : null,
-      true
+      true,
+      FIND_LIMIT
     );
     matchesRef.current = matches;
     setMatchCount(matches.length);
 
     if (matches.length === 0) {
-      findDecorationsRef.current?.clear();
-      findDecorationsRef.current = null;
+      clearFindDecorations();
       setCurrentMatchIdx(-1);
       return;
     }
@@ -1441,18 +1615,340 @@ export const App: React.FC = () => {
     setCurrentMatchIdx(activeIdx);
     applyFindHighlights(matches, activeIdx);
   }, [
+    applyFindHighlights,
+    clearFindDecorations,
+    findOpen,
+    findQuery,
+    matchCase,
+    useRegex,
+    wholeWord
+  ]);
+
+  const runFindRef = useRef(runFind);
+  runFindRef.current = runFind;
+
+  useEffect(() => {
+    if (!findOpen || !findQuery) {
+      clearFindDecorations();
+      matchesRef.current = [];
+      setMatchCount(0);
+      setCurrentMatchIdx(-1);
+      setFindError(false);
+      return;
+    }
+    if (useRegex) {
+      try {
+        new RegExp(findQuery);
+      } catch {
+        clearFindDecorations();
+        matchesRef.current = [];
+        setMatchCount(0);
+        setCurrentMatchIdx(-1);
+        setFindError(true);
+        return;
+      }
+    }
+    const timer = window.setTimeout(() => runFindRef.current(), 120);
+    return () => window.clearTimeout(timer);
+  }, [
     findOpen,
     findQuery,
     matchCase,
     wholeWord,
     useRegex,
     activeTabId,
-    activeTab?.content,
-    applyFindHighlights
+    editorReady,
+    findEpoch,
+    clearFindDecorations
   ]);
 
-  const lineCount = activeTab ? activeTab.content.split(/\r?\n/).length : 1;
-  const charCount = activeTab ? activeTab.content.length : 0;
+  const openFindBar = useCallback((withReplace: boolean) => {
+    const ed = paneRef.current?.getEditor();
+    const model = ed?.getModel();
+    const sel = ed?.getSelection();
+    if (model && sel && !sel.isEmpty()) {
+      const selected = model.getValueInRange(sel);
+      if (selected && !selected.includes('\n') && selected.length <= 200) {
+        setFindQuery(selected);
+      }
+    }
+    setShowReplace(withReplace);
+    setFindOpen(true);
+    requestAnimationFrame(() => {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    });
+  }, []);
+
+  const closeFindBar = useCallback(() => {
+    setFindOpen(false);
+    clearFindDecorations();
+    matchesRef.current = [];
+    setMatchCount(0);
+    setCurrentMatchIdx(-1);
+    paneRef.current?.getEditor()?.focus();
+  }, [clearFindDecorations]);
+
+  const navigateMatch = useCallback(
+    (delta: number) => {
+      const ed = paneRef.current?.getEditor();
+      if (!ed) return;
+      if (!findOpenRef.current) {
+        openFindBar(false);
+        return;
+      }
+      const list = matchesRef.current;
+      if (list.length === 0) return;
+      const cur = currentMatchIdxRef.current;
+      const base = cur >= 0 ? cur : delta > 0 ? -1 : 0;
+      const nextIdx = (base + delta + list.length) % list.length;
+      const match = list[nextIdx];
+      setCurrentMatchIdx(nextIdx);
+      currentFindDecorationRef.current?.clear();
+      currentFindDecorationRef.current = ed.createDecorationsCollection([
+        {
+          range: match.range,
+          options: {
+            className: 'find-current-highlight',
+            overviewRuler: {
+              color: '#ff9632',
+              position: 2 as monaco.editor.OverviewRulerLane
+            }
+          }
+        }
+      ]);
+      ed.setSelection(match.range);
+      ed.revealRangeInCenterIfOutsideViewport(match.range);
+    },
+    [openFindBar]
+  );
+
+  const replaceCurrent = useCallback(() => {
+    const ed = paneRef.current?.getEditor();
+    const list = matchesRef.current;
+    if (!ed || list.length === 0) return;
+    const idx =
+      currentMatchIdxRef.current >= 0 && currentMatchIdxRef.current < list.length
+        ? currentMatchIdxRef.current
+        : 0;
+    const match = list[idx];
+    ed.pushUndoStop();
+    ed.executeEdits('mynotepad-replace', [{ range: match.range, text: replaceText }]);
+    ed.pushUndoStop();
+    requestAnimationFrame(() => runFindRef.current());
+  }, [replaceText]);
+
+  const replaceAll = useCallback(() => {
+    const ed = paneRef.current?.getEditor();
+    const list = matchesRef.current;
+    if (!ed || list.length === 0) return;
+    ed.pushUndoStop();
+    ed.executeEdits(
+      'mynotepad-replace-all',
+      list.map((match) => ({ range: match.range, text: replaceText }))
+    );
+    ed.pushUndoStop();
+    requestAnimationFrame(() => runFindRef.current());
+  }, [replaceText]);
+
+  /* ------------------------------------------------------------------ */
+  /* Global keyboard shortcuts                                           */
+  /* ------------------------------------------------------------------ */
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = IS_MAC ? e.metaKey : e.ctrlKey;
+      const key = e.key.toLowerCase();
+      if (mod && e.altKey && e.code === 'KeyF') {
+        e.preventDefault();
+        openFindBar(true);
+      } else if (mod && !e.altKey && key === 'f') {
+        e.preventDefault();
+        openFindBar(false);
+      } else if (e.ctrlKey && !e.metaKey && key === 'h') {
+        e.preventDefault();
+        openFindBar(true);
+      } else if (e.key === 'F3') {
+        e.preventDefault();
+        navigateMatch(e.shiftKey ? -1 : 1);
+      } else if (e.key === 'Escape' && findOpen) {
+        e.preventDefault();
+        closeFindBar();
+      } else if (mod && key === 'n') {
+        e.preventDefault();
+        handleNewTab();
+      } else if (mod && key === 'o') {
+        e.preventDefault();
+        void handleOpenFiles();
+      } else if (mod && e.shiftKey && key === 's') {
+        e.preventDefault();
+        const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        if (cur) void saveTab(cur, true);
+      } else if (mod && key === 's') {
+        e.preventDefault();
+        const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        if (cur) void saveTab(cur, false);
+      } else if (mod && !e.shiftKey && key === 'w') {
+        e.preventDefault();
+        const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        if (cur) requestCloseTab(cur);
+      } else if (e.key === 'Tab' && e.ctrlKey) {
+        e.preventDefault();
+        const list = tabsRef.current;
+        if (list.length < 2) return;
+        const idx = list.findIndex((t) => t.id === activeTabIdRef.current);
+        const dir = e.shiftKey ? -1 : 1;
+        const next = list[(idx + dir + list.length) % list.length];
+        setActiveTabId(next.id);
+      } else if (e.key === 'F5' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        if (cur?.filePath) void reloadTabFromDisk(cur);
+      } else if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.key === 'Enter') {
+        e.preventDefault();
+        const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        if (cur) {
+          setDetailsTab({ tabId: cur.id, text: getTabText(cur.id) ?? '' });
+        }
+      } else if (e.altKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyZ') {
+        e.preventDefault();
+        setWordWrap((v) => !v);
+      } else if (mod && e.shiftKey && !e.altKey && e.code === 'KeyY') {
+        e.preventDefault();
+        setShowVault(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    handleNewTab,
+    handleOpenFiles,
+    saveTab,
+    requestCloseTab,
+    reloadTabFromDisk,
+    findOpen,
+    openFindBar,
+    closeFindBar,
+    navigateMatch,
+    getTabText
+  ]);
+
+  /* ------------------------------------------------------------------ */
+  /* Close menus / dialogs on outside click / Esc                        */
+  /* ------------------------------------------------------------------ */
+
+  useEffect(() => {
+    if (!tabMenu && !closePromptTab && !showSettings && !activeDiskPrompt) return;
+    const onClick = () => setTabMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setTabMenu(null);
+        setClosePromptTab(null);
+        setShowSettings(false);
+        if (activeDiskPrompt) dismissActiveDiskPrompt();
+      }
+    };
+    window.addEventListener('click', onClick);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', onClick);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [tabMenu, closePromptTab, showSettings, activeDiskPrompt, dismissActiveDiskPrompt]);
+
+  /* ------------------------------------------------------------------ */
+  /* Editor callbacks                                                    */
+  /* ------------------------------------------------------------------ */
+
+  const readInitialText = useCallback(
+    (tabId: string) => pendingTextRef.current.get(tabId) ?? null,
+    []
+  );
+
+  const onModelCreated = useCallback((tabId: string) => {
+    pendingTextRef.current.delete(tabId);
+  }, []);
+
+  const onModelDisposed = useCallback((tabId: string, text: string) => {
+    if (tabsRef.current.some((t) => t.id === tabId)) {
+      pendingTextRef.current.set(tabId, text);
+    }
+  }, []);
+
+  const onEditorContentChanged = useCallback(
+    (tabId: string) => {
+      markTabDirty(tabId);
+      if (findOpenRef.current) setFindEpoch((v) => v + 1);
+    },
+    [markTabDirty]
+  );
+
+  const handleEditorReady = useCallback(() => setEditorReady(true), []);
+  const handleFindRequest = useCallback(
+    (withReplace: boolean) => openFindBar(withReplace),
+    [openFindBar]
+  );
+  const handleNavigateMatch = useCallback(
+    (delta: number) => navigateMatch(delta),
+    [navigateMatch]
+  );
+
+  // Keep editor commands pointed at the latest callbacks.
+  const findRequestRef = useRef(handleFindRequest);
+  findRequestRef.current = handleFindRequest;
+  const navigateMatchHandlerRef = useRef(handleNavigateMatch);
+  navigateMatchHandlerRef.current = handleNavigateMatch;
+  const stableFindRequest = useCallback(
+    (withReplace: boolean) => findRequestRef.current(withReplace),
+    []
+  );
+  const stableNavigateMatch = useCallback(
+    (delta: number) => navigateMatchHandlerRef.current(delta),
+    []
+  );
+
+  /* ------------------------------------------------------------------ */
+  /* Status bar handlers                                                 */
+  /* ------------------------------------------------------------------ */
+
+  const handleToggleEol = useCallback(() => {
+    const tabId = activeTabIdRef.current;
+    const tab = tabsRef.current.find((t) => t.id === tabId);
+    if (!tab) return;
+    const nextEol: LineEnding = tab.eol === 'CRLF' ? 'LF' : 'CRLF';
+    markTabDirty(tabId);
+    setTabs((prev) =>
+      prev.map((t) => (t.id === tabId ? { ...t, eol: nextEol, dirty: true } : t))
+    );
+  }, [markTabDirty]);
+
+  const openDetailsForTab = useCallback(
+    async (tab: TabState) => {
+      let text = getTabText(tab.id);
+      if (text === null) {
+        await hydrateTab(tab.id);
+        text = getTabText(tab.id);
+      }
+      setDetailsTab({ tabId: tab.id, text: text ?? '' });
+    },
+    [getTabText, hydrateTab]
+  );
+
+  const handleOpenDetails = useCallback(() => {
+    const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+    if (tab) void openDetailsForTab(tab);
+  }, [openDetailsForTab]);
+
+  const handleChangeLanguage = useCallback((language: string) => {
+    const tabId = activeTabIdRef.current;
+    setTabs((prev) =>
+      prev.map((t) => (t.id === tabId ? { ...t, language } : t))
+    );
+  }, []);
+
+  const detailsMeta = detailsTab
+    ? tabs.find((t) => t.id === detailsTab.tabId) ?? null
+    : null;
 
   return (
     <div
@@ -1486,10 +1982,7 @@ export const App: React.FC = () => {
             try {
               return await window.myNotepad.readFile(p);
             } catch (err) {
-              const raw = err instanceof Error ? err.message : String(err);
-              return {
-                failed: `${f.name}: ${raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`
-              };
+              return { failed: `${f.name}: ${errorMessage(err)}` };
             }
           })
         ).then((results) => {
@@ -1557,14 +2050,14 @@ export const App: React.FC = () => {
 
           <button
             className="tool-btn"
-            onClick={() => editorRef.current?.trigger('toolbar', 'undo', null)}
+            onClick={() => paneRef.current?.getEditor()?.trigger('toolbar', 'undo', null)}
             title={`Undo (${MOD_LABEL}Z)`}
           >
             <Undo2 size={14} />
           </button>
           <button
             className="tool-btn"
-            onClick={() => editorRef.current?.trigger('toolbar', 'redo', null)}
+            onClick={() => paneRef.current?.getEditor()?.trigger('toolbar', 'redo', null)}
             title={IS_MAC ? 'Redo (⇧⌘Z)' : 'Redo (Ctrl+Y)'}
           >
             <Redo2 size={14} />
@@ -1937,124 +2430,31 @@ export const App: React.FC = () => {
 
       {/* Monaco Editor */}
       <div className="editor-container">
-        {activeTab && (
-          <Editor
-            height="100%"
-            path={activeTab.id}
-            defaultValue={activeTab.content}
-            language={activeTab.language}
+        <Suspense fallback={<div className="editor-placeholder">Loading editor…</div>}>
+          <EditorPane
+            ref={paneRef}
+            activeTabId={activeTab?.id ?? null}
+            loaded={activeTab?.loaded ?? false}
+            language={activeTab?.language ?? 'plaintext'}
             theme={resolvedTheme === 'dark' ? 'mynotepad-dark' : 'vs'}
-            beforeMount={(m) => {
-              m.editor.defineTheme('mynotepad-dark', {
-                base: 'vs-dark',
-                inherit: true,
-                rules: [],
-                colors: {
-                  'editor.background': '#0d1117',
-                  'editor.foreground': '#e6edf3',
-                  'editorLineNumber.foreground': '#64748b',
-                  'editorLineNumber.activeForeground': '#e6edf3',
-                  'editor.lineHighlightBackground': '#141923',
-                  'editor.selectionBackground': '#0ea5e940',
-                  'editorCursor.foreground': '#38bdf8'
-                }
-              });
-            }}
-            options={{
-              fontFamily: resolvedFontFamily,
-              fontSize: effectiveEditorFontSize,
-              fontWeight: fontWeightPref,
-              fontLigatures: false,
-              // Monaco's default translate3d layer hinting puts the text on its own
-              // GPU layer, which makes Chromium drop ClearType (LCD) antialiasing
-              // and fall back to blurry grayscale text, especially on Windows.
-              disableLayerHinting: true,
-              disableMonospaceOptimizations: !isLikelyMonospaceFont(resolvedFontFamily),
-              cursorWidth: uiStyle === 'classic' ? 3 : 2,
-              lineNumbersMinChars: uiStyle === 'classic' ? 5 : 4,
-              scrollbar: {
-                verticalScrollbarSize: uiStyle === 'classic' ? 20 : 16,
-                horizontalScrollbarSize: uiStyle === 'classic' ? 20 : 16
-              },
-              wordWrap: wordWrap ? 'on' : 'off',
-              minimap: { enabled: showMinimap },
-              automaticLayout: true,
-              scrollBeyondLastLine: false,
-              smoothScrolling: uiStyle !== 'classic',
-              renderWhitespace: 'selection',
-              bracketPairColorization: { enabled: true },
-              padding: { top: 8, bottom: 8 },
-              tabSize: 2
-            }}
-            onMount={(editor, m) => {
-              editorRef.current = editor;
-              monacoRef.current = m;
-              editor.addCommand(m.KeyMod.CtrlCmd | m.KeyCode.KeyF, () => {
-                openFindBarRef.current(false);
-              });
-              if (IS_MAC) {
-                editor.addCommand(
-                  m.KeyMod.CtrlCmd | m.KeyMod.Alt | m.KeyCode.KeyF,
-                  () => {
-                    openFindBarRef.current(true);
-                  }
-                );
-              } else {
-                editor.addCommand(m.KeyMod.CtrlCmd | m.KeyCode.KeyH, () => {
-                  openFindBarRef.current(true);
-                });
-              }
-              editor.addCommand(m.KeyCode.F3, () => {
-                navigateMatchRef.current(1);
-              });
-              editor.addCommand(m.KeyMod.Shift | m.KeyCode.F3, () => {
-                navigateMatchRef.current(-1);
-              });
-              if ('fonts' in document) {
-                void document.fonts.ready.then(() => {
-                  m.editor.remeasureFonts();
-                });
-              }
-              requestAnimationFrame(() => {
-                m.editor.remeasureFonts();
-              });
-              editor.onDidChangeCursorPosition((ev) => {
-                const sel = editor.getSelection();
-                const model = editor.getModel();
-                const selected =
-                  sel && model ? model.getValueInRange(sel).length : 0;
-                setCursorPos({
-                  line: ev.position.lineNumber,
-                  column: ev.position.column,
-                  selected
-                });
-              });
-              editor.onDidChangeCursorSelection(() => {
-                const pos = editor.getPosition();
-                const sel = editor.getSelection();
-                const model = editor.getModel();
-                const selected =
-                  sel && model ? model.getValueInRange(sel).length : 0;
-                setCursorPos({
-                  line: pos?.lineNumber ?? 1,
-                  column: pos?.column ?? 1,
-                  selected
-                });
-              });
-              editor.focus();
-            }}
-            onChange={(value) => {
-              if (suppressModelChangeRef.current) return;
-              const nextVal = value ?? '';
-              setTabs((prev) =>
-                prev.map((t) =>
-                  t.id === activeTab.id
-                    ? { ...t, content: nextVal, dirty: true }
-                    : t
-                )
-              );
-            }}
+            options={editorPaneOptions}
+            readInitialText={readInitialText}
+            onModelCreated={onModelCreated}
+            onModelDisposed={onModelDisposed}
+            onContentChanged={onEditorContentChanged}
+            onReady={handleEditorReady}
+            onFindRequest={stableFindRequest}
+            onNavigateMatch={stableNavigateMatch}
           />
+        </Suspense>
+
+        {activeTab && !activeTab.loaded && !activeTab.loadError && (
+          <div className="editor-placeholder">Loading {activeTab.title}…</div>
+        )}
+        {activeTab?.loadError && (
+          <div className="editor-placeholder">
+            Could not load {activeTab.title}: {activeTab.loadError}
+          </div>
         )}
 
         {isDragOver && (
@@ -2062,95 +2462,27 @@ export const App: React.FC = () => {
         )}
       </div>
 
-      {/* Status Bar */}
-      <div className="status-bar">
-        <div className="status-group">
-          <span>
-            Ln {cursorPos.line}, Col {cursorPos.column}
-            {cursorPos.selected > 0 ? ` (${cursorPos.selected} selected)` : ''}
-          </span>
-          <span>·</span>
-          <span>
-            {lineCount.toLocaleString()} lines, {charCount.toLocaleString()} chars
-          </span>
-          {activeTab?.filePath && (
-            <>
-              <span>·</span>
-              <span className="status-path" title={activeTab.filePath}>
-                {activeTab.filePath}
-              </span>
-            </>
-          )}
-        </div>
+      <StatusBar
+        activeTab={activeTab}
+        altLabel={ALT_LABEL}
+        onToggleEol={handleToggleEol}
+        onOpenDetails={handleOpenDetails}
+        onChangeLanguage={handleChangeLanguage}
+      />
 
-        <div className="status-group">
-          {activeTab && (
-            <>
-              <button
-                type="button"
-                className="status-pill-btn"
-                title="Click to toggle line ending (CRLF / LF)"
-                onClick={() => {
-                  const nextEol = activeTab.eol === 'CRLF' ? 'LF' : 'CRLF';
-                  setTabs((prev) =>
-                    prev.map((t) =>
-                      t.id === activeTab.id
-                        ? { ...t, eol: nextEol, dirty: true }
-                        : t
-                    )
-                  );
-                }}
-              >
-                {activeTab.eol}
-              </button>
-              <span title="File encoding. Files are saved back in the encoding they were opened with.">
-                {encodingLabel(activeTab.encoding)}
-              </span>
-              <button
-                type="button"
-                className="status-pill-btn"
-                title={`File details (${ALT_LABEL}Enter)`}
-                onClick={() => setDetailsTab(activeTab)}
-              >
-                <Info size={12} />
-              </button>
-              <select
-                className="status-select"
-                value={activeTab.language}
-                title="Syntax Language"
-                onChange={(e) => {
-                  const lang = e.target.value;
-                  setTabs((prev) =>
-                    prev.map((t) =>
-                      t.id === activeTab.id ? { ...t, language: lang } : t
-                    )
-                  );
-                }}
-              >
-                {!AVAILABLE_LANGUAGES.some((l) => l.id === activeTab.language) && (
-                  <option value={activeTab.language}>{activeTab.language}</option>
-                )}
-                {AVAILABLE_LANGUAGES.map((l) => (
-                  <option key={l.id} value={l.id}>
-                    {l.label}
-                  </option>
-                ))}
-              </select>
-            </>
-          )}
-        </div>
-      </div>
+      <Suspense fallback={null}>
+        {showVault && <VaultModal onClose={() => setShowVault(false)} />}
 
-      {showVault && <VaultModal onClose={() => setShowVault(false)} />}
-
-      {detailsTab && (
-        <FileDetailsModal
-          tab={tabs.find((t) => t.id === detailsTab.id) ?? detailsTab}
-          revealLabel={REVEAL_LABEL}
-          onReveal={(p) => void window.myNotepad.revealInExplorer(p)}
-          onClose={() => setDetailsTab(null)}
-        />
-      )}
+        {detailsTab && detailsMeta && (
+          <FileDetailsModal
+            tab={detailsMeta}
+            text={detailsTab.text}
+            revealLabel={REVEAL_LABEL}
+            onReveal={(p) => void window.myNotepad.revealInExplorer(p)}
+            onClose={() => setDetailsTab(null)}
+          />
+        )}
+      </Suspense>
 
       {/* Tab Right-Click Context Menu */}
       {tabMenu && (
@@ -2210,13 +2542,13 @@ export const App: React.FC = () => {
               setTabMenu(null);
               for (const t of tabs) {
                 if (t.id !== keep.id && !t.dirty) {
-                  disposeMonacoModel(t.id);
-                  diskSnapshotRef.current.delete(t.id);
+                  disposeTabResources(t.id);
                 }
               }
-              setTabs((prev) =>
-                prev.filter((t) => t.id === keep.id || t.dirty)
-              );
+              const remaining = tabs.filter((t) => t.id === keep.id || t.dirty);
+              tabsRef.current = remaining;
+              setTabs(remaining);
+              activeTabIdRef.current = keep.id;
               setActiveTabId(keep.id);
             }}
           >
@@ -2250,8 +2582,9 @@ export const App: React.FC = () => {
           <button
             className="context-menu-item"
             onClick={() => {
-              setDetailsTab(tabMenu.tab);
+              const t = tabMenu.tab;
               setTabMenu(null);
+              void openDetailsForTab(t);
             }}
           >
             <Info size={13} /> File Details...

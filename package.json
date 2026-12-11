@@ -31,9 +31,7 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@fontsource/google-sans": "^5.3.2",
-    "@fontsource/jetbrains-mono": "^5.3.0",
-    "@monaco-editor/react": "^4.7.0",
+    "@fontsource-variable/jetbrains-mono": "^5.3.1",
     "@tauri-apps/api": "^2.4.0",
     "@tauri-apps/plugin-dialog": "^2.2.0",
     "@tauri-apps/plugin-opener": "^2.2.6",

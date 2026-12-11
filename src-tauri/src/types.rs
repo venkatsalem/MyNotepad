@@ -61,6 +61,47 @@ pub struct SessionStatePayload {
     pub tabs: Vec<EditorTab>,
 }
 
+/// One restored tab; `content` is only present for draft-backed tabs so clean
+/// file tabs can be hydrated lazily on first activation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTabMeta {
+    pub id: String,
+    pub title: String,
+    pub file_path: Option<String>,
+    pub language: String,
+    pub eol: LineEnding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<FileEncoding>,
+    pub dirty: bool,
+    /// True when the tab's text lives in the drafts folder and has not been
+    /// read into the renderer yet.
+    #[serde(default)]
+    pub has_draft: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtime_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLoadPayload {
+    pub active_tab_id: Option<String>,
+    pub tabs: Vec<SessionTabMeta>,
+}
+
+/// Metadata-only session save payload. Document text is persisted separately
+/// through `save_draft`, only for the dirty tab that changed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMetaPayload {
+    pub active_tab_id: Option<String>,
+    pub tabs: Vec<SessionTabMeta>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileDetailsPayload {

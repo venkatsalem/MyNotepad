@@ -40,6 +40,55 @@ export interface SessionStatePayload {
   tabs: EditorTab[];
 }
 
+/**
+ * One restored tab. `content` is only sent for draft-backed tabs (unsaved or
+ * untitled); clean file tabs are hydrated lazily so startup does not read every
+ * open file from disk.
+ */
+export interface SessionTabMeta {
+  id: string;
+  title: string;
+  filePath: string | null;
+  language: string;
+  eol: LineEnding;
+  encoding?: FileEncoding;
+  dirty: boolean;
+  /** Text lives in the drafts folder and is loaded on first activation. */
+  hasDraft?: boolean;
+  content?: string;
+  mtimeMs?: number;
+  size?: number;
+}
+
+export interface SessionLoadPayload {
+  activeTabId: string | null;
+  tabs: SessionTabMeta[];
+}
+
+/** Metadata-only session save payload (never carries document text). */
+export interface SessionMetaPayload {
+  activeTabId: string | null;
+  tabs: SessionTabMeta[];
+}
+
+/** Renderer-side tab state. Document text lives in Monaco models, not here. */
+export interface TabState {
+  id: string;
+  title: string;
+  filePath: string | null;
+  language: string;
+  eol: LineEnding;
+  encoding?: FileEncoding;
+  dirty: boolean;
+  /** False until the file text has been read into Monaco (lazy restore). */
+  loaded: boolean;
+  /** Dirty/untitled text still sits in the drafts folder, unread. */
+  hasDraft?: boolean;
+  mtimeMs?: number;
+  size?: number;
+  loadError?: string;
+}
+
 /** Read-only facts about a file on disk, for the File Details popup. */
 export interface FileDetailsPayload {
   exists: boolean;

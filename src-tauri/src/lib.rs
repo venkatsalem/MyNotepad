@@ -34,6 +34,37 @@ pub fn run() {
     let vault_manager = VaultManager::new();
 
     let app = tauri::Builder::default()
+        // Must be registered first: forwards files opened by a second instance
+        // into this one instead of spawning another WebView2 process.
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            let Some(fs_state) = app.try_state::<AppFileState>() else {
+                return;
+            };
+            let ready = fs_state.renderer_ready.lock().map(|g| *g).unwrap_or(false);
+            let cwd = PathBuf::from(cwd);
+            for raw in argv.into_iter().skip(1) {
+                if raw.starts_with('-') {
+                    continue;
+                }
+                let pb = PathBuf::from(&raw);
+                let resolved = if pb.is_absolute() { pb } else { cwd.join(pb) };
+                if !resolved.is_file() {
+                    continue;
+                }
+                if ready {
+                    if let Ok(loaded) = crate::file_ops::load_file_from_disk(&resolved) {
+                        let _ = app.emit("open-file-from-shell", loaded);
+                    }
+                } else if let Ok(mut pending) = fs_state.pending_initial_paths.lock() {
+                    pending.push(resolved);
+                }
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(app_file_state)
@@ -69,7 +100,9 @@ pub fn run() {
             file_ops::set_watched_paths,
             file_ops::write_file,
             file_ops::load_session,
-            file_ops::save_session,
+            file_ops::save_session_meta,
+            file_ops::save_draft,
+            file_ops::read_draft,
             file_ops::reveal_in_explorer,
             file_ops::get_file_details,
             file_ops::set_theme_source,
@@ -98,11 +131,7 @@ pub fn run() {
             let Some(fs_state) = app_handle.try_state::<AppFileState>() else {
                 return;
             };
-            let ready = fs_state
-                .renderer_ready
-                .lock()
-                .map(|g| *g)
-                .unwrap_or(false);
+            let ready = fs_state.renderer_ready.lock().map(|g| *g).unwrap_or(false);
             for url in urls {
                 if let Ok(path) = url.to_file_path() {
                     if path.is_file() {

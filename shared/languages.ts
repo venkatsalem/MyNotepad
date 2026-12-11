@@ -51,7 +51,7 @@ const EXT_TO_LANG: Record<string, string> = {
   '.cpp': 'cpp',
   '.cc': 'cpp',
   '.cxx': 'cpp',
-  '.c': 'c',
+  '.c': 'cpp',
   '.h': 'cpp',
   '.hpp': 'cpp',
   '.rb': 'ruby',
