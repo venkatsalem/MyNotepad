@@ -40,6 +40,7 @@ const EXT_TO_LANG: Record<string, string> = {
   '.scss': 'scss',
   '.less': 'less',
   '.md': 'markdown',
+  '.markdown': 'markdown',
   '.mdx': 'markdown',
   '.py': 'python',
   '.rs': 'rust',

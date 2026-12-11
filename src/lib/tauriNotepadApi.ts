@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open, save } from '@tauri-apps/plugin-dialog';
+import { openUrl } from '@tauri-apps/plugin-opener';
 
 import type { MyNotepadApi, SaveFileResult } from '../../shared/api';
 import type {
@@ -224,6 +225,10 @@ export function createTauriNotepadApi(): MyNotepadApi {
 
     revealInExplorer(targetPath: string) {
       return invoke<void>('reveal_in_explorer', { targetPath });
+    },
+
+    openExternalUrl(url: string) {
+      return openUrl(url);
     },
 
     getFileDetails(filePath: string) {

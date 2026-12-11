@@ -45,6 +45,7 @@ export interface MyNotepadApi {
   saveSessionMeta: (payload: SessionMetaPayload) => Promise<void>;
   saveDraft: (tabId: string, content: string) => Promise<void>;
   revealInExplorer: (targetPath: string) => Promise<void>;
+  openExternalUrl: (url: string) => Promise<void>;
   getFileDetails: (filePath: string) => Promise<FileDetailsPayload>;
   setThemeSource: (source: "system" | "light" | "dark") => Promise<void>;
   setTitle: (title: string) => Promise<void>;

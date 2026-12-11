@@ -17,6 +17,7 @@ import {
   ChevronRight,
   ChevronUp,
   Copy,
+  Eye,
   FilePlus,
   FolderOpen,
   Info,
@@ -54,10 +55,14 @@ import { StatusBar } from './StatusBar';
 import {
   type EditorPaneHandle
 } from './editor/EditorPane';
+import type { MarkdownPreviewMode } from './MarkdownPreview';
 
 // The editor (and all of Monaco) loads after the window shell is painted.
 const EditorPane = lazy(() =>
   import('./editor/EditorPane').then((module) => ({ default: module.EditorPane }))
+);
+const MarkdownPreview = lazy(() =>
+  import('./MarkdownPreview').then((module) => ({ default: module.MarkdownPreview }))
 );
 const VaultModal = lazy(() =>
   import('./VaultModal').then((module) => ({ default: module.VaultModal }))
@@ -375,6 +380,10 @@ export const App: React.FC = () => {
   const [matchCount, setMatchCount] = useState(0);
   const [currentMatchIdx, setCurrentMatchIdx] = useState(-1);
   const [findEpoch, setFindEpoch] = useState(0);
+  const [previewModes, setPreviewModes] = useState<
+    Record<string, 'split' | 'preview'>
+  >({});
+  const [previewText, setPreviewText] = useState('');
 
   const paneRef = useRef<EditorPaneHandle | null>(null);
   const tabsRef = useRef<TabState[]>(tabs);
@@ -394,6 +403,8 @@ export const App: React.FC = () => {
   const recheckDiskQueuedRef = useRef(false);
   const findOpenRef = useRef(false);
   findOpenRef.current = findOpen;
+  const previewTimerRef = useRef<number | null>(null);
+  const activePreviewModeRef = useRef<MarkdownPreviewMode>('off');
 
   // Document text lives in Monaco models. This map only holds text for tabs
   // that have not been materialized into a model yet.
@@ -552,6 +563,10 @@ export const App: React.FC = () => {
     () => tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? null,
     [tabs, activeTabId]
   );
+  const isMarkdownTab = activeTab?.language === 'markdown';
+  const activePreviewMode: MarkdownPreviewMode =
+    isMarkdownTab && activeTab ? (previewModes[activeTab.id] ?? 'off') : 'off';
+  activePreviewModeRef.current = activePreviewMode;
 
   // Sync window title with active document
   useEffect(() => {
@@ -590,6 +605,12 @@ export const App: React.FC = () => {
       window.clearTimeout(timer);
       draftTimersRef.current.delete(tabId);
     }
+    setPreviewModes((prev) => {
+      if (!(tabId in prev)) return prev;
+      const next = { ...prev };
+      delete next[tabId];
+      return next;
+    });
   }, []);
 
   const scheduleDraftSave = useCallback(
@@ -663,6 +684,12 @@ export const App: React.FC = () => {
       window.clearTimeout(timer);
       draftTimersRef.current.delete(tabId);
     }
+    setPreviewModes((prev) => {
+      if (!(tabId in prev)) return prev;
+      const next = { ...prev };
+      delete next[tabId];
+      return next;
+    });
   }, []);
 
   const editorPaneOptions = useMemo<monaco.editor.IStandaloneEditorConstructionOptions>(
@@ -883,6 +910,9 @@ export const App: React.FC = () => {
             : t
         )
       );
+      if (tabId === activeTabIdRef.current && activePreviewModeRef.current !== 'off') {
+        setPreviewText(loaded.content);
+      }
     },
     [clearDraftTimer, recordDiskSnapshot, setTabText]
   );
@@ -1836,6 +1866,15 @@ export const App: React.FC = () => {
       } else if (mod && e.shiftKey && !e.altKey && e.code === 'KeyY') {
         e.preventDefault();
         setShowVault(true);
+      } else if (mod && e.shiftKey && !e.altKey && e.code === 'KeyV') {
+        const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        if (cur?.language === 'markdown') {
+          e.preventDefault();
+          setTabPreviewMode(
+            cur.id,
+            activePreviewModeRef.current === 'off' ? 'split' : 'off'
+          );
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1895,12 +1934,63 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const setTabPreviewMode = useCallback(
+    (tabId: string, mode: MarkdownPreviewMode) => {
+      setPreviewModes((prev) => {
+        if (mode === 'off') {
+          if (!(tabId in prev)) return prev;
+          const next = { ...prev };
+          delete next[tabId];
+          return next;
+        }
+        if (prev[tabId] === mode) return prev;
+        return { ...prev, [tabId]: mode };
+      });
+      if (mode === 'off') {
+        window.requestAnimationFrame(() => paneRef.current?.getEditor()?.focus());
+      }
+    },
+    []
+  );
+
+  // Sync rendered markdown text when preview opens, switches tabs, or finishes loading.
+  const activeTabLoadedForPreview = activeTab?.loaded ?? false;
+  useEffect(() => {
+    if (previewTimerRef.current !== null) {
+      window.clearTimeout(previewTimerRef.current);
+      previewTimerRef.current = null;
+    }
+    if (!activeTab?.id || !activeTabLoadedForPreview || activePreviewMode === 'off') {
+      setPreviewText('');
+      return;
+    }
+    setPreviewText(getTabText(activeTab.id) ?? '');
+  }, [activeTab?.id, activeTabLoadedForPreview, activePreviewMode, getTabText]);
+
+  useEffect(() => {
+    return () => {
+      if (previewTimerRef.current !== null) {
+        window.clearTimeout(previewTimerRef.current);
+        previewTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const onEditorContentChanged = useCallback(
     (tabId: string) => {
       markTabDirty(tabId);
       if (findOpenRef.current) setFindEpoch((v) => v + 1);
+      if (tabId === activeTabIdRef.current && activePreviewModeRef.current !== 'off') {
+        if (previewTimerRef.current !== null) {
+          window.clearTimeout(previewTimerRef.current);
+        }
+        previewTimerRef.current = window.setTimeout(() => {
+          previewTimerRef.current = null;
+          setPreviewText(getTabText(tabId) ?? '');
+        }, 120);
+      }
     },
-    [markTabDirty]
+    [getTabText, markTabDirty]
   );
 
   const handleEditorReady = useCallback(() => setEditorReady(true), []);
@@ -2122,6 +2212,20 @@ export const App: React.FC = () => {
         </div>
 
         <div className="toolbar-group">
+          {isMarkdownTab && activeTab && (
+            <button
+              className={`tool-btn ${activePreviewMode !== 'off' ? 'active' : ''}`}
+              onClick={() =>
+                setTabPreviewMode(
+                  activeTab.id,
+                  activePreviewMode === 'off' ? 'split' : 'off'
+                )
+              }
+              title={`Toggle Markdown Preview (${SHIFT_MOD_LABEL}V)`}
+            >
+              <Eye size={14} /> Preview
+            </button>
+          )}
           <button
             className={`tool-btn ${wordWrap ? 'active' : ''}`}
             onClick={() => setWordWrap((v) => !v)}
@@ -2468,34 +2572,56 @@ export const App: React.FC = () => {
         )}
       </div>
 
-      {/* Monaco Editor */}
+      {/* Monaco Editor + Optional Markdown Preview */}
       <div className="editor-container">
-        <Suspense fallback={<div className="editor-placeholder">Loading editor…</div>}>
-          <EditorPane
-            ref={paneRef}
-            activeTabId={activeTab?.id ?? null}
-            loaded={activeTab?.loaded ?? false}
-            language={activeTab?.language ?? 'plaintext'}
-            theme={resolvedTheme === 'dark' ? 'mynotepad-dark' : 'vs'}
-            options={editorPaneOptions}
-            readInitialText={readInitialText}
-            onModelCreated={onModelCreated}
-            onModelDisposed={onModelDisposed}
-            onContentChanged={onEditorContentChanged}
-            onReady={handleEditorReady}
-            onFindRequest={stableFindRequest}
-            onNavigateMatch={stableNavigateMatch}
-          />
-        </Suspense>
+        <div
+          className={
+            activePreviewMode === 'preview'
+              ? 'editor-pane-host hidden'
+              : 'editor-pane-host'
+          }
+        >
+          <Suspense fallback={<div className="editor-placeholder">Loading editor…</div>}>
+            <EditorPane
+              ref={paneRef}
+              activeTabId={activeTab?.id ?? null}
+              loaded={activeTab?.loaded ?? false}
+              language={activeTab?.language ?? 'plaintext'}
+              theme={resolvedTheme === 'dark' ? 'mynotepad-dark' : 'vs'}
+              options={editorPaneOptions}
+              readInitialText={readInitialText}
+              onModelCreated={onModelCreated}
+              onModelDisposed={onModelDisposed}
+              onContentChanged={onEditorContentChanged}
+              onReady={handleEditorReady}
+              onFindRequest={stableFindRequest}
+              onNavigateMatch={stableNavigateMatch}
+            />
+          </Suspense>
 
-        {activeTab && !activeTab.loaded && !activeTab.loadError && (
-          <div className="editor-placeholder">Loading {activeTab.title}…</div>
-        )}
-        {activeTab?.loadError && (
-          <div className="editor-placeholder">
-            Could not load {activeTab.title}: {activeTab.loadError}
-          </div>
-        )}
+          {activeTab && !activeTab.loaded && !activeTab.loadError && (
+            <div className="editor-placeholder">Loading {activeTab.title}…</div>
+          )}
+          {activeTab?.loadError && (
+            <div className="editor-placeholder">
+              Could not load {activeTab.title}: {activeTab.loadError}
+            </div>
+          )}
+        </div>
+
+        {isMarkdownTab &&
+          activeTab &&
+          activeTab.loaded &&
+          activePreviewMode !== 'off' && (
+            <Suspense fallback={null}>
+              <MarkdownPreview
+                text={previewText}
+                title={activeTab.title}
+                mode={activePreviewMode}
+                onChangeMode={(mode) => setTabPreviewMode(activeTab.id, mode)}
+              />
+            </Suspense>
+          )}
 
         {isDragOver && (
           <div className="drop-overlay">Drop file(s) here to open in MyNotepad</div>

@@ -406,7 +406,7 @@ pub fn detect_language(file_path: &Path) -> &'static str {
         "css" => "css",
         "scss" => "scss",
         "less" => "less",
-        "md" | "mdx" => "markdown",
+        "md" | "markdown" | "mdx" => "markdown",
         "py" => "python",
         "rs" => "rust",
         "go" => "go",
