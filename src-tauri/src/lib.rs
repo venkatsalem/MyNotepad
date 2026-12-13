@@ -69,6 +69,15 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(app_file_state)
         .manage(vault_manager)
+        .setup(|app| {
+            // Undecorated windows need resizing enabled explicitly on Windows;
+            // Tauri normally does this itself only for single-webview windows.
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_resizable(true);
+            }
+            Ok(())
+        })
         .on_window_event(|window, event| match event {
             WindowEvent::Focused(true) => {
                 let _ = window.emit("window-focused", ());

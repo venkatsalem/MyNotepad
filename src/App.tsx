@@ -52,6 +52,7 @@ import type {
   UiStyle
 } from '../shared/types';
 import { StatusBar } from './StatusBar';
+import { TitleBar } from './TitleBar';
 import {
   type EditorPaneHandle
 } from './editor/EditorPane';
@@ -2130,6 +2131,14 @@ export const App: React.FC = () => {
         });
       }}
     >
+      {IS_WINDOWS && (
+        <TitleBar
+          title={activeTab?.title ?? 'MyNotepad'}
+          filePath={activeTab?.filePath ?? null}
+          dirty={Boolean(activeTab?.dirty)}
+        />
+      )}
+
       {/* Top Toolbar */}
       <div className="toolbar">
         <div className="toolbar-group">

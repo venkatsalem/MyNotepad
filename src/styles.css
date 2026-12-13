@@ -15,6 +15,7 @@
   --dirty-dot: #f59e0b;
   --danger: #f87171;
   --text-scale: 1;
+  --titlebar-height: 44px;
   --font-ui: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif;
 }
 
@@ -61,6 +62,91 @@ body,
   width: 100%;
   height: 100%;
   position: relative;
+}
+
+/* Custom Windows title bar (44px, matching SiteSangam) */
+.title-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  position: relative;
+  height: var(--titlebar-height);
+  flex-shrink: 0;
+  user-select: none;
+  /* Above dialogs, so the window can still be moved and closed. */
+  z-index: 1600;
+  background: var(--bg-root);
+  border-bottom: 1px solid var(--border);
+}
+
+.title-bar-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: 14px;
+  margin-right: auto;
+  min-width: 0;
+  /* Leave room for the window controls. */
+  max-width: calc(100% - 190px);
+  color: var(--text-secondary);
+  /* Let drags through to the bar underneath. */
+  pointer-events: none;
+}
+
+.title-bar-app {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.title-bar-sep {
+  color: var(--text-muted);
+}
+
+.title-bar-doc {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.title-bar-dirty {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--dirty-dot);
+  flex-shrink: 0;
+}
+
+.title-bar-controls {
+  display: flex;
+  height: 100%;
+  flex-shrink: 0;
+}
+
+.title-bar-controls button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: default;
+}
+
+.title-bar-controls button:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.title-bar-controls button.close:hover {
+  background: #c42b1c;
+  color: #fff;
 }
 
 /* Top Toolbar */
