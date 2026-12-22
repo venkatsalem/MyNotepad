@@ -14,6 +14,7 @@ export interface EditorPaneHandle {
   getModel: (tabId: string) => monaco.editor.ITextModel | null;
   hasModel: (tabId: string) => boolean;
   getValue: (tabId: string) => string | null;
+  getValueLength: (tabId: string) => number | null;
   setValue: (tabId: string, text: string) => void;
   disposeModel: (tabId: string) => void;
   remeasureFonts: () => void;
@@ -314,6 +315,10 @@ export const EditorPane = forwardRef<EditorPaneHandle, EditorPaneProps>(
         getValue: (tabId) => {
           const model = modelsRef.current.get(tabId);
           return model ? model.getValue() : null;
+        },
+        getValueLength: (tabId) => {
+          const model = modelsRef.current.get(tabId);
+          return model ? model.getValueLength() : null;
         },
         setValue: (tabId, text) => {
           const model = modelsRef.current.get(tabId);

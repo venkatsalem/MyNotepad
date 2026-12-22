@@ -1,6 +1,8 @@
 import React, {
   lazy,
   Suspense,
+  type ComponentType,
+  type RefAttributes,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -54,14 +56,15 @@ import type {
 import { StatusBar } from './StatusBar';
 import { TitleBar } from './TitleBar';
 import {
-  type EditorPaneHandle
+  type EditorPaneHandle,
+  type EditorPaneProps
 } from './editor/EditorPane';
 import type { MarkdownPreviewMode } from './MarkdownPreview';
 
-// The editor (and all of Monaco) loads after the window shell is painted.
-const EditorPane = lazy(() =>
-  import('./editor/EditorPane').then((module) => ({ default: module.EditorPane }))
-);
+type EditorPaneComponent = ComponentType<
+  EditorPaneProps & RefAttributes<EditorPaneHandle>
+>;
+
 const MarkdownPreview = lazy(() =>
   import('./MarkdownPreview').then((module) => ({ default: module.MarkdownPreview }))
 );
@@ -94,6 +97,16 @@ const REVEAL_LABEL = IS_MAC
 const MAX_FIND_DECORATIONS = 2000;
 const FIND_LIMIT = 10000;
 const DRAFT_SAVE_DELAY_MS = 1000;
+const MEDIUM_DRAFT_THRESHOLD = 256 * 1024;
+const MEDIUM_DRAFT_SAVE_DELAY_MS = 2500;
+const LARGE_DRAFT_THRESHOLD = 2 * 1024 * 1024;
+const LARGE_DRAFT_SAVE_DELAY_MS = 4000;
+
+function draftSaveDelayMs(length: number): number {
+  if (length >= LARGE_DRAFT_THRESHOLD) return LARGE_DRAFT_SAVE_DELAY_MS;
+  if (length >= MEDIUM_DRAFT_THRESHOLD) return MEDIUM_DRAFT_SAVE_DELAY_MS;
+  return DRAFT_SAVE_DELAY_MS;
+}
 
 function makeTabId(): string {
   return `tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -154,6 +167,7 @@ let bootDataPromise:
   | Promise<{
       initialFiles: LoadedFilePayload[];
       session: SessionLoadPayload | null;
+      textScaleFactor: number;
     }>
   | null = null;
 
@@ -161,8 +175,13 @@ function loadBootData() {
   if (!bootDataPromise) {
     bootDataPromise = Promise.all([
       window.myNotepad.getInitialFiles().catch(() => [] as LoadedFilePayload[]),
-      window.myNotepad.loadSession().catch(() => null)
-    ]).then(([initialFiles, session]) => ({ initialFiles, session }));
+      window.myNotepad.loadSession().catch(() => null),
+      window.myNotepad.getTextScaleFactor().catch(() => 1)
+    ]).then(([initialFiles, session, rawScale]) => ({
+      initialFiles,
+      session,
+      textScaleFactor: Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1
+    }));
   }
   return bootDataPromise;
 }
@@ -346,6 +365,8 @@ export const App: React.FC = () => {
   const [tabs, setTabs] = useState<TabState[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>('');
   const [sessionLoaded, setSessionLoaded] = useState(false);
+  const [EditorPaneComponent, setEditorPaneComponent] =
+    useState<EditorPaneComponent | null>(null);
   const [editorReady, setEditorReady] = useState(false);
   const [detailsTab, setDetailsTab] = useState<{ tabId: string; text: string } | null>(
     null
@@ -416,6 +437,21 @@ export const App: React.FC = () => {
 
   tabsRef.current = tabs;
   activeTabIdRef.current = activeTabId;
+
+  // Deliberately not React.lazy/Suspense: a Suspense fallback committed after
+  // boot data arrives makes React hold the retry for about 300 ms (its fallback
+  // throttle), which delayed the editor mounting.
+  useEffect(() => {
+    let cancelled = false;
+    import('./editor/EditorPane')
+      .then((module) => {
+        if (!cancelled) setEditorPaneComponent(() => module.EditorPane);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -515,27 +551,17 @@ export const App: React.FC = () => {
   }, [fontFamilyPref, resolvedFontFamily]);
 
   useEffect(() => {
-    let active = true;
-    void window.myNotepad
-      .getTextScaleFactor()
-      .then((scale) => {
-        if (active && Number.isFinite(scale) && scale > 0) {
-          setTextScaleFactor(scale);
-        }
-      })
-      .catch(() => {});
     const unsubscribe = window.myNotepad.onTextScaleFactorChanged((scale) => {
       if (Number.isFinite(scale) && scale > 0) {
         setTextScaleFactor(scale);
       }
     });
     return () => {
-      active = false;
       unsubscribe();
     };
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.style.setProperty('--text-scale', String(textScaleFactor));
   }, [textScaleFactor]);
 
@@ -591,6 +617,13 @@ export const App: React.FC = () => {
     return pending !== undefined ? pending : null;
   }, []);
 
+  const getTabTextLength = useCallback((tabId: string): number | null => {
+    const fromModel = paneRef.current?.getValueLength(tabId);
+    if (fromModel !== null && fromModel !== undefined) return fromModel;
+    const pending = pendingTextRef.current.get(tabId);
+    return pending !== undefined ? pending.length : null;
+  }, []);
+
   const setTabText = useCallback((tabId: string, text: string) => {
     const pane = paneRef.current;
     if (pane?.hasModel(tabId)) {
@@ -606,27 +639,22 @@ export const App: React.FC = () => {
       window.clearTimeout(timer);
       draftTimersRef.current.delete(tabId);
     }
-    setPreviewModes((prev) => {
-      if (!(tabId in prev)) return prev;
-      const next = { ...prev };
-      delete next[tabId];
-      return next;
-    });
   }, []);
 
   const scheduleDraftSave = useCallback(
     (tabId: string) => {
       clearDraftTimer(tabId);
+      const delay = draftSaveDelayMs(getTabTextLength(tabId) ?? 0);
       const handle = window.setTimeout(() => {
         draftTimersRef.current.delete(tabId);
         if (!dirtyTabIdsRef.current.has(tabId)) return;
         const text = getTabText(tabId);
         if (text === null) return;
         void window.myNotepad.saveDraft(tabId, text).catch(() => {});
-      }, DRAFT_SAVE_DELAY_MS);
+      }, delay);
       draftTimersRef.current.set(tabId, handle);
     },
-    [clearDraftTimer, getTabText]
+    [clearDraftTimer, getTabText, getTabTextLength]
   );
 
   const markTabDirty = useCallback(
@@ -790,7 +818,7 @@ export const App: React.FC = () => {
           next.length === 1 &&
           !next[0].filePath &&
           !next[0].dirty &&
-          (getTabText(next[0].id) ?? '') === ''
+          (getTabTextLength(next[0].id) ?? 0) === 0
         ) {
           disposeTabResources(next[0].id);
           next[0] = newTab;
@@ -807,7 +835,7 @@ export const App: React.FC = () => {
         setActiveTabId(targetId);
       }
     },
-    [disposeTabResources, getTabText, recordDiskSnapshot]
+    [disposeTabResources, getTabTextLength, recordDiskSnapshot]
   );
 
   const hydrateTab = useCallback(
@@ -1105,7 +1133,11 @@ export const App: React.FC = () => {
     void (async () => {
       // One shared fetch: signals renderer readiness, returns CLI files, and
       // restores session metadata without reading every open file.
-      const { initialFiles, session } = await loadBootData();
+      const {
+        initialFiles,
+        session,
+        textScaleFactor: bootScale
+      } = await loadBootData();
       if (cancelled) return;
 
       const restored: TabState[] = [];
@@ -1154,6 +1186,7 @@ export const App: React.FC = () => {
         sessionActive && restored.some((t) => t.id === sessionActive)
           ? sessionActive
           : restored[0].id;
+      setTextScaleFactor(bootScale);
       activeTabIdRef.current = nextActive;
       setActiveTabId(nextActive);
       setSessionLoaded(true);
@@ -1468,17 +1501,18 @@ export const App: React.FC = () => {
 
   const requestCloseTab = useCallback(
     (tab: TabState) => {
-      const text = getTabText(tab.id);
       if (
         tab.dirty &&
-        (tab.filePath !== null || (text?.length ?? 0) > 0 || Boolean(tab.hasDraft))
+        (tab.filePath !== null ||
+          Boolean(tab.hasDraft) ||
+          (getTabTextLength(tab.id) ?? 0) > 0)
       ) {
         setClosePromptTab(tab);
         return;
       }
       forceCloseTab(tab.id);
     },
-    [forceCloseTab, getTabText]
+    [forceCloseTab, getTabTextLength]
   );
 
   const clearTabDrag = useCallback(() => {
@@ -2590,8 +2624,8 @@ export const App: React.FC = () => {
               : 'editor-pane-host'
           }
         >
-          <Suspense fallback={<div className="editor-placeholder">Loading editor…</div>}>
-            <EditorPane
+          {sessionLoaded && EditorPaneComponent && (
+            <EditorPaneComponent
               ref={paneRef}
               activeTabId={activeTab?.id ?? null}
               loaded={activeTab?.loaded ?? false}
@@ -2606,7 +2640,12 @@ export const App: React.FC = () => {
               onFindRequest={stableFindRequest}
               onNavigateMatch={stableNavigateMatch}
             />
-          </Suspense>
+          )}
+          {!(sessionLoaded && EditorPaneComponent) &&
+            !(activeTab && !activeTab.loaded && !activeTab.loadError) &&
+            !activeTab?.loadError && (
+              <div className="editor-placeholder">Loading editor…</div>
+            )}
 
           {activeTab && !activeTab.loaded && !activeTab.loadError && (
             <div className="editor-placeholder">Loading {activeTab.title}…</div>

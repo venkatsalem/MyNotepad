@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crossbeam_channel::{unbounded as cb_unbounded, Sender as CbSender, TryRecvError};
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State, Theme, WebviewWindow};
+use tauri::{window::Color, AppHandle, Emitter, Manager, State, Theme, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::text_codec::{
@@ -1081,16 +1081,77 @@ fn file_details_impl(file_path: &str) -> FileDetailsPayload {
     }
 }
 
-#[tauri::command]
-pub fn set_theme_source(window: WebviewWindow, source: String) -> Result<(), String> {
-    let theme = match source.as_str() {
+const THEME_PREF_FILE: &str = "theme.txt";
+const DARK_WINDOW_BG: Color = Color(13, 17, 23, 255); // #0d1117
+const LIGHT_WINDOW_BG: Color = Color(255, 255, 255, 255); // #ffffff
+
+fn normalize_theme_source(source: &str) -> &'static str {
+    match source {
+        "light" => "light",
+        "dark" => "dark",
+        _ => "system",
+    }
+}
+
+fn parse_saved_theme_source(raw: &str) -> &'static str {
+    match raw.trim() {
+        "light" => "light",
+        "dark" => "dark",
+        "system" => "system",
+        _ => "dark",
+    }
+}
+
+fn apply_window_theme(window: &WebviewWindow, source: &str) -> Result<(), String> {
+    let theme = match source {
         "light" => Some(Theme::Light),
         "dark" => Some(Theme::Dark),
         _ => None,
     };
     window
         .set_theme(theme)
-        .map_err(|e| format!("Failed to set window theme: {}", e))
+        .map_err(|e| format!("Failed to set window theme: {}", e))?;
+    let is_light = match source {
+        "light" => true,
+        "dark" => false,
+        _ => matches!(window.theme(), Ok(Theme::Light)),
+    };
+    let _ = window.set_background_color(Some(if is_light {
+        LIGHT_WINDOW_BG
+    } else {
+        DARK_WINDOW_BG
+    }));
+    Ok(())
+}
+
+pub fn apply_saved_window_theme(app: &AppHandle, window: &WebviewWindow) {
+    let path = resolve_app_data_dir(app).join(THEME_PREF_FILE);
+    let saved = fs::read_to_string(path)
+        .ok()
+        .map(|s| parse_saved_theme_source(&s))
+        .unwrap_or("dark");
+    let _ = apply_window_theme(window, saved);
+}
+
+#[tauri::command]
+pub fn set_theme_source(
+    app: AppHandle,
+    window: WebviewWindow,
+    source: String,
+) -> Result<(), String> {
+    let normalized = normalize_theme_source(&source);
+    apply_window_theme(&window, normalized)?;
+    let app_data_dir = resolve_app_data_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = app_data_dir.join(THEME_PREF_FILE);
+        if fs::read_to_string(&path).ok().as_deref().map(str::trim) == Some(normalized) {
+            return;
+        }
+        if fs::create_dir_all(&app_data_dir).is_ok() {
+            let _ = write_file_atomic_fast(&path, normalized.as_bytes());
+        }
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -1373,4 +1434,26 @@ pub async fn get_text_scale_factor() -> f64 {
     })
     .await
     .unwrap_or(1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_theme_source, parse_saved_theme_source};
+
+    #[test]
+    fn normalizes_theme_source_values() {
+        assert_eq!(normalize_theme_source("light"), "light");
+        assert_eq!(normalize_theme_source("dark"), "dark");
+        assert_eq!(normalize_theme_source("system"), "system");
+        assert_eq!(normalize_theme_source("unknown"), "system");
+    }
+
+    #[test]
+    fn parses_saved_theme_source_with_dark_default() {
+        assert_eq!(parse_saved_theme_source("light\n"), "light");
+        assert_eq!(parse_saved_theme_source(" dark "), "dark");
+        assert_eq!(parse_saved_theme_source("system"), "system");
+        assert_eq!(parse_saved_theme_source(""), "dark");
+        assert_eq!(parse_saved_theme_source("invalid"), "dark");
+    }
 }
